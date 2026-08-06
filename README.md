@@ -16,6 +16,9 @@ rustport = "0.1"
 
 | 仕様 | 内容 | 実装状況 |
 |------|------|----------|
+| RFC 5280 | X.509 と証明書経路の検証 | DER パース・名前照合・チェーン構築 |
+| RFC 6125 | 証明書の名前照合 | `subjectAltName` とワイルドカード規則 |
+| RFC 8017 | RSA (PKCS#1) | PKCS1-v1_5 と PSS の署名検証 |
 | RFC 8446 | TLS 1.3 | 鍵スケジュール・ハンドシェイクメッセージ・クライアント |
 | RFC 9000 | QUIC トランスポート | ワイヤフォーマット・状態機械・フロー制御 |
 | RFC 9001 | QUIC で使用する TLS | パケット保護・鍵導出・ヘッダ保護 |
@@ -37,6 +40,9 @@ rustport = "0.1"
 - **TLS 1.3 クライアントハンドシェイク** — ClientHello から 1-RTT 鍵の導出まで。
   鍵スケジュールは RFC 8448 の固定値と一致、握手全体は独立実装のサーバ側と
   同じ秘密に到達することを結合テストで確認済み。
+- **証明書と署名の検証** — X.509 の DER パース、`subjectAltName` の名前照合、
+  有効期限、チェーン構築、`pathLenConstraint`。署名は ECDSA P-256 (RFC 6979 の
+  ベクタで検証済み) と RSA PKCS#1 v1.5 / PSS。
 - **QUIC パケット保護の全経路** — 鍵導出、AEAD、ヘッダ保護、パケット番号の切り詰めと復元。
   RFC 9001 Appendix A のテストベクタ (Initial 秘密、鍵、IV、ヘッダ保護マスク、
   Retry 完全性タグ) と一致することを確認済み。
@@ -50,12 +56,12 @@ rustport = "0.1"
 
 ### まだ動かないもの
 
-- **証明書と署名の検証**。ハンドシェイクは
-  [`ServerVerifier`](src/infrastructure/tls/verifiers.rs) を通して検証を委ねるが、
-  その実装がまだない。必要なのは X.509 の DER パースと、ECDSA P-256 / RSA-PSS /
-  Ed25519 の署名検証。**これがない状態で公開ネットワークのサーバへ接続してはならない。**
-  ローカルのテストサーバ向けに `dangerous-no-verification` フィーチャで
-  無検証の実装を有効にできる (既定では無効)。
+- **SHA-384 / SHA-512 と Ed25519**。これらで署名された証明書は検証できないため
+  **拒否する** (黙って受け入れることはしない)。提示する `signature_algorithms` も
+  `ecdsa_secp256r1_sha256` と `rsa_pss_rsae_sha256` の 2 つに絞ってある。
+  SHA-256 系だけで大半の WebPKI は通るが、一部のルート CA には届かない。
+- **失効確認 (CRL / OCSP)、名前制約、証明書ポリシー、証明書透明性**。
+  必要なら [`ServerVerifier`](src/infrastructure/tls/verifiers.rs) を自前実装して足す。
 - **サーバ側のハンドシェイク**。署名生成が未実装のため。
 - **HelloRetryRequest**。X25519 しか提示しないため通常は送られてこないが、
   受け取った場合はエラーになる。
@@ -104,6 +110,7 @@ src/
 ├── infrastructure/
 │   ├── codecs/                  ゼロコピーのワイヤフォーマット
 │   ├── crypto/                  自前実装の暗号プリミティブ
+│   ├── certificates/            X.509 のパースとチェーン検証
 │   ├── tls/                     TLS 1.3 (鍵スケジュール・メッセージ・クライアント)
 │   ├── sockets/                 std::net::UdpSocket アダプタ
 │   ├── clocks.rs                std::time::Instant アダプタ
@@ -247,7 +254,7 @@ if let Some((level, secrets)) = progress.secrets {
 cargo test
 ```
 
-344 テスト (単体 338 + 結合 6)。うち RFC のテストベクタと突き合わせているもの:
+453 テスト (単体 447 + 結合 6)。うち RFC のテストベクタと突き合わせているもの:
 
 | 対象 | 出典 |
 |------|------|
@@ -267,11 +274,18 @@ cargo test
 | Retry 完全性タグ | RFC 9001 Appendix A.4 |
 | TLS 1.3 Early Secret と derived | RFC 8448 §3 |
 | HelloRetryRequest の random | RFC 8446 §4.1.3 |
+| ECDSA P-256 の署名 | RFC 6979 Appendix A.2.5 |
+| P-256 の基点と 2G | SEC 2 |
 
 TLS ハンドシェイク全体は、テスト内に独立実装したサーバ側と突き合わせる。両者が
 同じ握手秘密・アプリケーション秘密に到達し、互いの Finished を検証できることを
 確認している。自前の符号化器と復号器を往復させるだけでは、仕様の解釈が一貫して
 間違っていても通ってしまうため。
+
+証明書チェーンの検証は、テスト内で実際に署名した証明書を使う。拒否経路
+(信頼されないルート、中間証明書の欠落、署名の 1 ビット改変、ホスト名不一致、
+ワイルドカードの深すぎる一致、期限切れ、CA でない発行者、経路長制約超過、
+`subjectAltName` なし、提示していない署名アルゴリズム) をすべて個別に確認している。
 
 ```bash
 cargo clippy --all-targets --all-features

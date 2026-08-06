@@ -7,6 +7,7 @@ pub mod codecs;
 pub mod crypto;
 pub mod entropies;
 pub mod sockets;
+pub mod tls;
 
 pub use clocks::MonotonicClock;
 pub use entropies::SystemEntropy;

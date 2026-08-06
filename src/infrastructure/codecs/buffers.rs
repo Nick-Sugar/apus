@@ -156,6 +156,14 @@ impl<'a> Writer<'a> {
         self.write_bytes(&value.to_be_bytes())
     }
 
+    /// ビッグエンディアンで 3 バイト書く。TLS の 24 ビット長フィールドで使う。
+    pub fn write_u24(&mut self, value: u32) -> Result<(), CodecError> {
+        if value > 0x00ff_ffff {
+            return Err(CodecError::MalformedField);
+        }
+        self.write_bytes(&value.to_be_bytes()[1..])
+    }
+
     /// ビッグエンディアンで 4 バイト書く。
     pub fn write_u32(&mut self, value: u32) -> Result<(), CodecError> {
         self.write_bytes(&value.to_be_bytes())
@@ -320,6 +328,24 @@ mod tests {
         let mut writer = Writer::new(&mut buffer);
         writer.write_u8(0).expect("room");
         assert_eq!(writer.overwrite_at(0, &[0, 0]), Err(CodecError::BufferTooSmall));
+    }
+
+    #[test]
+    fn round_trips_a_twenty_four_bit_length() {
+        let mut buffer = [0u8; 8];
+        let mut writer = Writer::new(&mut buffer);
+        writer.write_u24(0x0a_bcde).expect("room");
+        assert_eq!(writer.peek_written(), &[0x0a, 0xbc, 0xde]);
+
+        let mut reader = Reader::new(&buffer[..3]);
+        assert_eq!(reader.read_u24().expect("in range"), 0x0a_bcde);
+    }
+
+    #[test]
+    fn refuses_a_twenty_four_bit_value_that_does_not_fit() {
+        let mut buffer = [0u8; 8];
+        let mut writer = Writer::new(&mut buffer);
+        assert_eq!(writer.write_u24(0x0100_0000), Err(CodecError::MalformedField));
     }
 
     #[test]

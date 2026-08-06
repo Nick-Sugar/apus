@@ -1,22 +1,15 @@
 //! プレゼンテーション層。公開 API。
 //!
-//! W3C WebTransport のセマンティクスを Rust の型で表現する。下位レイヤの詳細
-//! (パケット番号、鍵、フレーム) はここでは見えない。
+//! W3C WebTransport のセマンティクスを Rust の型で表現する。QUIC のパケットや
+//! TLS の鍵はここには現れない。
 //!
-//! # いま動くもの
-//!
-//! - [`Endpoint`]: UDP ソケット越しに QUIC パケットを保護して送受信する。鍵を与えれば
-//!   単体で完結して動く。RFC 9001 の鍵導出・AEAD・ヘッダ保護はすべて実装済み。
-//! - [`Session`]: WebTransport セッションの状態遷移、拡張 CONNECT の組み立て、
-//!   データグラムとストリームの多重化。
-//!
-//! # まだ動かないもの
-//!
-//! TLS 1.3 ハンドシェイクが未実装のため、任意のサーバへ「つなぐ」ことはできない。
-//! 詳細と回避策は [`crate::application::ports::handshakes`] を参照。
+//! 非同期 API は tokio 上で動く。quinn がランタイムを要求するため、同期版は提供
+//! しない。
 
-pub mod endpoints;
+pub mod clients;
 pub mod sessions;
+pub mod streams;
 
-pub use endpoints::Endpoint;
+pub use clients::{WebTransportClient, establish_session};
 pub use sessions::{Session, SessionConfig};
+pub use streams::{RecvStream, SendStream};

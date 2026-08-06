@@ -248,10 +248,10 @@ mod tests {
             ..make_capabilities()
         };
         let stream_id = StreamId::try_from_u64(0).expect("in range");
-        assert_eq!(
-            begin_session(stream_id, &capabilities).map(|_| ()),
+        assert!(matches!(
+            begin_session(stream_id, &capabilities),
             Err(Error::Http3(Http3ErrorCode::SettingsError))
-        );
+        ));
     }
 
     #[test]
@@ -295,10 +295,10 @@ mod tests {
         encode_named_field(static_indexes::STATUS_200, "404", &mut block_writer).expect("room");
         let block_len = block_writer.to_position();
 
-        assert_eq!(
+        assert!(matches!(
             finish_session(&mut session, &block[..block_len], &make_capabilities()),
             Err(Error::Http3(Http3ErrorCode::ConnectError))
-        );
+        ));
         assert_eq!(session.to_state(), SessionState::Failed);
     }
 

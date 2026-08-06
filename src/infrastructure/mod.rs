@@ -1,15 +1,10 @@
 //! インフラストラクチャ層。
 //!
-//! ポートの具体実装と、ワイヤフォーマット・暗号のような「外の世界の決まりごと」を扱う。
+//! 外の世界の決まりごと (ワイヤフォーマット) と、外部クレートとの境界を扱う。
+//!
+//! QUIC・TLS・証明書検証は quinn と rustls に委ねている。ここにあるのはその上に
+//! 積む HTTP/3 と WebTransport の層だけ。
 
-pub mod certificates;
-pub mod clocks;
 pub mod codecs;
-pub mod crypto;
-pub mod entropies;
-pub mod sockets;
-pub mod tls;
-
-pub use clocks::MonotonicClock;
-pub use entropies::SystemEntropy;
-pub use sockets::UdpDatagramSocket;
+pub mod http3;
+pub mod transports;

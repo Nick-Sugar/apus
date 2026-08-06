@@ -100,10 +100,10 @@ mod tests {
     fn rejects_a_duplicate_session() {
         let mut registry = SessionRegistry::new();
         registry.insert(begin_session(1)).expect("new id");
-        assert_eq!(
+        assert!(matches!(
             registry.insert(begin_session(1)),
             Err(Error::Http3(Http3ErrorCode::StreamCreationError))
-        );
+        ));
     }
 
     #[test]

@@ -114,7 +114,13 @@ mod tests {
     #[test]
     fn reports_a_payload_with_no_quarter_stream_id() {
         use crate::domain::errors::CodecError;
-        assert_eq!(verify_not_empty(&[]), Err(Error::Http3(Http3ErrorCode::MessageError)));
-        assert_eq!(read_datagram_payload(&[]), Err(Error::Codec(CodecError::UnexpectedEnd)));
+        assert!(matches!(
+            verify_not_empty(&[]),
+            Err(Error::Http3(Http3ErrorCode::MessageError))
+        ));
+        assert!(matches!(
+            read_datagram_payload(&[]),
+            Err(Error::Codec(CodecError::UnexpectedEnd))
+        ));
     }
 }

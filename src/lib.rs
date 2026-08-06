@@ -1,17 +1,24 @@
 //! # rustport
 //!
-//! 依存ライブラリゼロの WebTransport 実装。トランスポートは `std::net::UdpSocket` のみを使う。
+//! WebTransport (HTTP/3 over QUIC) のクライアント。QUIC は [`quinn`]、TLS と証明書
+//! 検証は [`rustls`] に委ね、本クレートはその上の層を担う。
+//!
+//! ## 責務の分担
+//!
+//! | 層 | 担当 |
+//! |----|------|
+//! | QUIC トランスポート、損失回復、輻輳制御 | quinn |
+//! | TLS 1.3、証明書チェーン検証 | rustls |
+//! | HTTP/3 フレーム、QPACK、Capsule Protocol | 本クレート |
+//! | WebTransport のセッション・ストリーム・データグラム | 本クレート |
 //!
 //! ## 準拠仕様
 //!
 //! | 仕様 | 内容 |
 //! |------|------|
-//! | RFC 9000 | QUIC トランスポート |
-//! | RFC 9001 | QUIC で使用する TLS |
-//! | RFC 9002 | QUIC 損失検知と輻輳制御 |
 //! | RFC 9114 | HTTP/3 |
-//! | RFC 9204 | QPACK |
-//! | RFC 9221 | QUIC DATAGRAM 拡張 |
+//! | RFC 9204 | QPACK (静的テーブルのみ) |
+//! | RFC 9220 | HTTP/3 の拡張 CONNECT |
 //! | RFC 9297 | HTTP Datagrams と Capsule Protocol |
 //! | draft-ietf-webtrans-http3 | WebTransport over HTTP/3 |
 //! | W3C WebTransport | ブラウザ API のセマンティクス |
@@ -21,28 +28,33 @@
 //! ```text
 //! presentation    公開 API。W3C WebTransport のセマンティクスを Rust 型で表現する。
 //!      ↓
-//! application     ユースケース。ポート (trait) 越しに I/O を駆動する。
+//! application     ユースケース。送るべきバイト列を組み立てる。I/O は持たない。
 //!      ↓
-//! domain          純粋なドメイン。I/O もアロケーションも持たない。
+//! domain          純粋なドメイン。セッションの状態遷移だけ。
 //!      ↑
-//! infrastructure  ポートの実装。std::net、暗号、ワイヤフォーマットのコーデック。
+//! infrastructure  ワイヤフォーマットのコーデックと、quinn / rustls との境界。
 //! ```
 //!
-//! 依存の向きは常に `domain` へ向かう。`domain` は他のどのレイヤも参照しない。
+//! ## 使い方
 //!
-//! ## メモリ方針
+//! ```no_run
+//! use rustport::{SessionConfig, WebTransportClient};
 //!
-//! - パースはゼロコピー。フレームやヘッダは入力バッファを借用する。
-//! - コネクション ID・鍵・ノンスは固定長配列。ヒープを使わない。
-//! - I/O バッファは呼び出し側が用意する。ライブラリ内部で確保しない。
+//! # async fn run() -> rustport::Result<()> {
+//! let client = WebTransportClient::open()?;
+//! let address = "127.0.0.1:4433".parse().expect("valid address");
+//! let mut session = client
+//!     .connect(address, &SessionConfig::new("example.com", "/echo"))
+//!     .await?;
 //!
-//! ## セキュリティ上の注意
-//!
-//! 暗号プリミティブ ([`infrastructure::crypto`]) は依存ゼロの要件を満たすために
-//! 自前実装している。第三者による監査を受けていないため、本番環境の対外通信に
-//! そのまま用いないこと。
+//! session.send_datagram(b"hello")?;
+//! let reply = session.read_datagram().await?;
+//! session.close(0, "done").await?;
+//! # Ok(())
+//! # }
+//! ```
 
-#![doc(html_root_url = "https://docs.rs/rustport/0.1.0")]
+#![doc(html_root_url = "https://docs.rs/rustport/0.2.0")]
 #![warn(missing_docs)]
 #![warn(rustdoc::broken_intra_doc_links)]
 
@@ -52,4 +64,4 @@ pub mod infrastructure;
 pub mod presentation;
 
 pub use domain::errors::{Error, Result};
-pub use presentation::{Endpoint, Session, SessionConfig};
+pub use presentation::{RecvStream, SendStream, Session, SessionConfig, WebTransportClient};

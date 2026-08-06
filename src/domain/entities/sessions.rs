@@ -231,7 +231,7 @@ mod tests {
     fn fails_on_a_rejection() {
         let mut session = begin_session();
         let result = session.record_connect_response(404, false);
-        assert_eq!(result, Err(Error::Http3(Http3ErrorCode::ConnectError)));
+        assert!(matches!(result, Err(Error::Http3(Http3ErrorCode::ConnectError))));
         assert_eq!(session.to_state(), SessionState::Failed);
     }
 
@@ -239,7 +239,7 @@ mod tests {
     fn refuses_streams_before_establishment() {
         let mut session = begin_session();
         let id = StreamId::try_from_u64(8).expect("in range");
-        assert_eq!(session.attach_stream(id), Err(Error::Closed));
+        assert!(matches!(session.attach_stream(id), Err(Error::Closed)));
     }
 
     #[test]

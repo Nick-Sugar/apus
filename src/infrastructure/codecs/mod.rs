@@ -1,15 +1,14 @@
 //! ワイヤフォーマットのコーデック。
 //!
-//! 復号はゼロコピー。フレームやヘッダは入力バッファを借用し、内部でアロケートしない。
-//! 符号化は呼び出し側が用意したバッファへ直接書き込む。
+//! QUIC のパケットとフレームは quinn が扱うため、ここに残るのはその上の層だけ。
+//! HTTP/3 のフレーム、QPACK、Capsule Protocol、そしてそれらが共有する可変長整数。
+//!
+//! 復号はゼロコピー。フレームやカプセルは入力バッファを借用し、内部でアロケートしない。
 
 pub mod buffers;
 pub mod capsules;
-pub mod frames;
 pub mod http3_frames;
-pub mod packets;
 pub mod qpack;
-pub mod transport_parameters;
 pub mod var_ints;
 
 pub use buffers::{Reader, Writer};

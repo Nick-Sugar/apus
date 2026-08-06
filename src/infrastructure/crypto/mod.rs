@@ -10,12 +10,16 @@
 //! 監査済みの実装への差し替えを検討すること。
 
 pub mod aeads;
+pub mod big_integers;
 pub mod block_ciphers;
 pub mod curves;
 pub mod hashes;
 pub mod kdfs;
 pub mod macs;
+pub mod modular_arithmetics;
+pub mod p256s;
 pub mod packet_keys;
+pub mod rsas;
 pub mod stream_ciphers;
 
 pub use aeads::{AeadAlgorithm, AeadKey};

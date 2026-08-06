@@ -508,7 +508,14 @@ fn merge_progress(accumulated: &mut HandshakeProgress, latest: HandshakeProgress
 mod tests {
     use super::*;
     use crate::application::ports::entropies::SeededEntropy;
-    use crate::infrastructure::tls::messages::HEADER_LEN;
+    use crate::infrastructure::codecs::buffers::Reader;
+    use crate::infrastructure::tls::extensions::{
+        self, VERSION_TLS12, X25519_KEY_LEN, named_groups,
+    };
+    use crate::infrastructure::tls::messages::{
+        CertificateChain, HEADER_LEN, RANDOM_LEN, write_handshake_message, write_u8_prefixed,
+    };
+    use core::cell::RefCell;
 
     /// テスト用の、何も検証しない方針。
     struct AcceptAnything;
@@ -676,6 +683,199 @@ mod tests {
             .write_handshake_data(EncryptionLevel::Handshake, &mut buffer)
             .expect("no work yet");
         assert_eq!(written, 0);
+    }
+
+    /// 検証方針に何が渡されたかを記録するテスト用の実装。
+    #[derive(Default)]
+    struct RecordingVerifier {
+        /// `verify_handshake_signature` が受け取った葉証明書。
+        received_leaf: RefCell<Vec<u8>>,
+        /// チェーン検証で失敗を返すかどうか。
+        rejects_chain: bool,
+    }
+
+    impl ServerVerifier for RecordingVerifier {
+        fn verify_certificate_chain(
+            &self,
+            _server_name: &str,
+            _chain: &CertificateChain<'_>,
+        ) -> Result<()> {
+            if self.rejects_chain {
+                return Err(Error::Transport(TransportErrorCode::CryptoError(48)));
+            }
+            Ok(())
+        }
+
+        fn verify_handshake_signature(
+            &self,
+            leaf: &[u8],
+            _scheme: u16,
+            _signature: &[u8],
+            _content: &[u8],
+        ) -> Result<()> {
+            *self.received_leaf.borrow_mut() = leaf.to_vec();
+            Ok(())
+        }
+    }
+
+    /// ClientHello から X25519 公開鍵を取り出す。
+    fn read_client_key_share(body: &[u8]) -> [u8; X25519_KEY_LEN] {
+        let mut reader = Reader::new(body);
+        reader.skip(2 + RANDOM_LEN).expect("version and random");
+        let session_len = usize::from(reader.read_u8().expect("length"));
+        reader.skip(session_len).expect("session id");
+        let suites_len = usize::from(reader.read_u16().expect("length"));
+        reader.skip(suites_len).expect("cipher suites");
+        let compression_len = usize::from(reader.read_u8().expect("length"));
+        reader.skip(compression_len).expect("compression methods");
+
+        let list = ExtensionIterator::new(&mut reader).expect("extension list");
+        let share = find_extension(list, extension_types::KEY_SHARE)
+            .expect("valid")
+            .expect("present");
+        let (_, key) = read_server_key_share(&share[2..]).expect("valid entry");
+        let mut public_key = [0u8; X25519_KEY_LEN];
+        public_key.copy_from_slice(key);
+        public_key
+    }
+
+    /// ServerHello を組み立てる。
+    fn build_server_hello(server_public_key: &[u8; X25519_KEY_LEN]) -> Vec<u8> {
+        let mut buffer = [0u8; 512];
+        let mut writer = Writer::new(&mut buffer);
+        write_handshake_message(&mut writer, handshake_types::SERVER_HELLO, |body| {
+            body.write_u16(VERSION_TLS12)?;
+            body.write_bytes(&[0x33u8; RANDOM_LEN])?;
+            write_u8_prefixed(body, &[])?;
+            body.write_u16(cipher_suites::TLS_AES_128_GCM_SHA256)?;
+            body.write_u8(0)?;
+            let position = extensions::reserve_length(body)?;
+
+            body.write_u16(extension_types::SUPPORTED_VERSIONS)?;
+            let version_position = extensions::reserve_length(body)?;
+            body.write_u16(VERSION_TLS13)?;
+            extensions::backfill_length(body, version_position)?;
+
+            body.write_u16(extension_types::KEY_SHARE)?;
+            let share_position = extensions::reserve_length(body)?;
+            body.write_u16(named_groups::X25519)?;
+            let key_position = extensions::reserve_length(body)?;
+            body.write_bytes(server_public_key)?;
+            extensions::backfill_length(body, key_position)?;
+            extensions::backfill_length(body, share_position)?;
+
+            extensions::backfill_length(body, position)
+        })
+        .expect("room");
+        let written = writer.to_position();
+        buffer[..written].to_vec()
+    }
+
+    /// EncryptedExtensions・Certificate・CertificateVerify をこの順で並べる。
+    fn build_server_flight(leaf: &[u8]) -> Vec<u8> {
+        let mut parameters = [0u8; 256];
+        let mut parameter_writer = Writer::new(&mut parameters);
+        encode_transport_parameters(
+            &TransportParameters::new_for_web_transport(),
+            &mut parameter_writer,
+        )
+        .expect("room");
+        let parameters_len = parameter_writer.to_position();
+
+        let mut buffer = vec![0u8; 4096];
+        let mut writer = Writer::new(&mut buffer);
+        write_handshake_message(&mut writer, handshake_types::ENCRYPTED_EXTENSIONS, |body| {
+            let position = extensions::reserve_length(body)?;
+            extensions::write_quic_transport_parameters(&parameters[..parameters_len], body)?;
+            extensions::backfill_length(body, position)
+        })
+        .expect("room");
+        write_handshake_message(&mut writer, handshake_types::CERTIFICATE, |body| {
+            body.write_u8(0)?;
+            body.write_u24((3 + leaf.len() + 2) as u32)?;
+            body.write_u24(leaf.len() as u32)?;
+            body.write_bytes(leaf)?;
+            body.write_u16(0)
+        })
+        .expect("room");
+        write_handshake_message(&mut writer, handshake_types::CERTIFICATE_VERIFY, |body| {
+            body.write_u16(0x0403)?;
+            body.write_u16(8)?;
+            body.write_bytes(&[0xaa; 8])
+        })
+        .expect("room");
+        let written = writer.to_position();
+        buffer[..written].to_vec()
+    }
+
+    /// ClientHello と ServerHello を交換したところまで進める。
+    fn exchange_hellos<V: ServerVerifier>(client: &mut ClientHandshake<V>) {
+        let mut buffer = [0u8; 2048];
+        let written = client
+            .write_handshake_data(EncryptionLevel::Initial, &mut buffer)
+            .expect("room");
+        let client_key_share = read_client_key_share(&buffer[HEADER_LEN..written]);
+        assert_ne!(client_key_share, [0u8; X25519_KEY_LEN]);
+
+        let server_private_key = [0x77u8; SCALAR_LEN];
+        let server_hello = build_server_hello(&compute_public_key(&server_private_key));
+        client
+            .read_handshake_data(EncryptionLevel::Initial, &server_hello)
+            .expect("valid ServerHello");
+    }
+
+    #[test]
+    fn hands_the_real_leaf_certificate_to_the_verifier() {
+        // 証明書は Certificate メッセージの借用が切れた後に使われる。空スライスを
+        // 渡してしまうと検証方針は何も確かめられない。
+        let config = ClientConfig::new_for_http3("example.com");
+        let mut entropy = SeededEntropy::new(9);
+        let mut client =
+            ClientHandshake::start(&config, RecordingVerifier::default(), &mut entropy)
+                .expect("valid name");
+        exchange_hellos(&mut client);
+
+        let leaf = b"pretend this is a DER certificate";
+        let flight = build_server_flight(leaf);
+        client
+            .read_handshake_data(EncryptionLevel::Handshake, &flight)
+            .expect("verifier accepts");
+
+        assert_eq!(client.verifier.received_leaf.borrow().as_slice(), leaf);
+    }
+
+    #[test]
+    fn aborts_the_handshake_when_the_chain_is_rejected() {
+        let config = ClientConfig::new_for_http3("example.com");
+        let mut entropy = SeededEntropy::new(10);
+        let verifier = RecordingVerifier { rejects_chain: true, ..Default::default() };
+        let mut client =
+            ClientHandshake::start(&config, verifier, &mut entropy).expect("valid name");
+        exchange_hellos(&mut client);
+
+        let flight = build_server_flight(b"leaf");
+        assert_eq!(
+            client.read_handshake_data(EncryptionLevel::Handshake, &flight),
+            Err(Error::Transport(TransportErrorCode::CryptoError(48)))
+        );
+        // 拒否された後は署名検証まで進まない。
+        assert!(client.verifier.received_leaf.borrow().is_empty());
+    }
+
+    #[test]
+    fn releases_the_leaf_certificate_once_the_signature_is_checked() {
+        let config = ClientConfig::new_for_http3("example.com");
+        let mut entropy = SeededEntropy::new(11);
+        let mut client =
+            ClientHandshake::start(&config, RecordingVerifier::default(), &mut entropy)
+                .expect("valid name");
+        exchange_hellos(&mut client);
+
+        client
+            .read_handshake_data(EncryptionLevel::Handshake, &build_server_flight(b"leaf"))
+            .expect("verifier accepts");
+        // 接続の寿命いっぱい抱え込まないこと。
+        assert!(client.leaf_certificate.is_empty());
     }
 
     #[test]

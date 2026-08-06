@@ -41,7 +41,7 @@
 | `domain/` | プロトコルの意味・状態遷移・計算 | `core`, `alloc` 相当のみ |
 | `application/ports/` | 外界に要求する能力の trait 宣言 | `domain` |
 | `application/use_cases/` | ドメインを組み合わせたユースケース | `domain`, `ports`, `infrastructure::codecs`, `infrastructure::crypto` |
-| `infrastructure/` | ポートの実装、ワイヤフォーマット、暗号、TLS | `domain`, `std` |
+| `infrastructure/` | ポートの実装、ワイヤフォーマット、暗号、TLS、証明書 | `domain`, `std` |
 | `presentation/` | 公開 API | すべて |
 
 ## テストの書き方
@@ -62,17 +62,26 @@
 - ドメインの状態機械とフロー制御・輻輳制御
 - WebTransport のセッション・データグラム・ストリーム多重化
 - TLS 1.3 クライアントハンドシェイク (鍵スケジュール・メッセージ・状態機械)
+- X.509 の解析、証明書チェーン検証、ECDSA P-256 と RSA の署名検証
 
 未完了 (優先度順):
-1. **証明書と署名の検証** — `infrastructure/tls/verifiers.rs` の `ServerVerifier`
-   を実装する。必要なのは X.509 の DER パース、名前照合、有効期限確認、チェーン構築と、
-   ECDSA P-256 / RSA-PSS / Ed25519 の署名検証。**これがないと中間者攻撃を検出できない。**
-   署名検証には P-256 の体演算と点演算、RSA には多倍長のべき剰余が要る。
-2. **サーバ側ハンドシェイク** — 署名生成が前提なので 1 の後。
+1. **SHA-384 / SHA-512** — これがないと `sha384WithRSAEncryption` などで署名された
+   証明書を検証できず拒否になる。実装すれば Ed25519 (SHA-512 が前提) も射程に入る。
+   FIPS 180-4 の 80 個のラウンド定数が要るので、`abc` のテストベクタで必ず突き合わせる。
+2. **サーバ側ハンドシェイク** — 署名生成が前提。P-256 の署名生成は定数時間の
+   スカラー倍が別途要る (現行の `multiply_point` はビットで分岐する)。
 3. **QPACK のハフマン復号** — RFC 7541 Appendix B の符号表が要る。
    現状は `CodecError::UnsupportedHuffman` を返す。
 4. **ストリームの再組み立てバッファ** — 順序が入れ替わった STREAM フレームの結合。
-5. HelloRetryRequest、0-RTT、経路移行、ステートレスリセット。
+5. 失効確認 (CRL / OCSP)、名前制約、HelloRetryRequest、0-RTT、経路移行。
+
+## 暗号を触るときの注意
+
+- `p256s::multiply_point` と `big_integers` のべき剰余は **指数・スカラーのビットで
+  分岐する**。公開値の検証専用。署名生成や鍵交換に転用しない。
+- パディング検証は「探索」ではなく「全体照合」で書く。PKCS#1 v1.5 を末尾から
+  走査する実装は Bleichenbacher の署名偽造を通す。
+- DER は最短形以外を拒否する。同じ証明書に複数の表現があると、署名の前提が崩れる。
 
 ## よく使うコマンド
 

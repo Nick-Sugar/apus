@@ -6,13 +6,17 @@
 //!
 //! # 制限
 //!
-//! ハフマン符号化された文字列は復号できず [`CodecError::UnsupportedHuffman`] を返す。
-//! 送信側は常に非ハフマンで符号化する (RFC 7541 §5.2 でどちらも許されている)。
-//! 応答の `:status` は静的テーブル参照で送られるのが一般的なため、実用上の
-//! 支障は少ないが、任意のヘッダを読む用途には足りない。
+//! 動的テーブルは扱わない。`QPACK_MAX_TABLE_CAPACITY` を通知しないので既定の 0 に
+//! なり、相手も動的テーブルを使えない (RFC 9204 §3.2.2)。そのためヘッダブロックが
+//! 相手の挿入待ちでブロックすることもない。
+//!
+//! ハフマン符号は [`huffman_codes`] で扱う。送信は短くなるときだけハフマンにし、
+//! 受信はどちらも読める。
 
 use crate::domain::errors::CodecError;
 use crate::infrastructure::codecs::buffers::{Reader, Writer};
+use crate::infrastructure::codecs::huffman_codes;
+use std::borrow::Cow;
 
 /// 本実装が参照する静的テーブルの範囲 (RFC 9204 Appendix A の先頭 31 件)。
 const STATIC_TABLE: [(&str, &str); 31] = [
@@ -65,13 +69,17 @@ pub mod static_indexes {
     pub const STATUS_200: u64 = 25;
 }
 
-/// 復号したフィールド行。名前と値は入力または静的テーブルを借用する。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// 復号したフィールド行。
+///
+/// 名前と値は [`Cow`]。非ハフマンなら入力か静的テーブルを借用し、ハフマンだった
+/// ものだけ復号後のバイト列を所有する。ブラウザは値をハフマンで送ってくるため、
+/// 借用だけで済ませることはできない。
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FieldLine<'a> {
     /// フィールド名 (小文字)。
-    pub name: &'a [u8],
+    pub name: Cow<'a, [u8]>,
     /// フィールド値。
-    pub value: &'a [u8],
+    pub value: Cow<'a, [u8]>,
 }
 
 /// 静的テーブルの索引から `(名前, 値)` を引く。
@@ -138,16 +146,38 @@ pub fn encode_literal_field(
     value: &str,
     writer: &mut Writer<'_>,
 ) -> Result<(), CodecError> {
-    // パターン `001` + N=0 + H=0 + 3 ビット前置整数 (名前長)。
-    encode_prefixed_integer(writer, 0b0010_0000, 3, name.len() as u64)?;
-    writer.write_bytes(name.as_bytes())?;
+    // パターン `001` + N=0 + H + 3 ビット前置整数 (名前長)。
+    write_literal(name.as_bytes(), 0b0010_0000, 0b0010_1000, 3, writer)?;
     encode_string(value, writer)
 }
 
-/// 文字列リテラルを書く。ハフマン符号化は行わない。
+/// 文字列リテラルを書く。
 fn encode_string(value: &str, writer: &mut Writer<'_>) -> Result<(), CodecError> {
-    encode_prefixed_integer(writer, 0, 7, value.len() as u64)?;
-    writer.write_bytes(value.as_bytes())
+    write_literal(value.as_bytes(), 0, 0x80, 7, writer)
+}
+
+/// バイト列をリテラルとして書く。短くなるときだけハフマンにする。
+///
+/// `plain_flags` と `huffman_flags` は前置バイトの上位ビットに載せるパターンで、
+/// 後者は H ビットを立てたもの。
+fn write_literal(
+    plain: &[u8],
+    plain_flags: u8,
+    huffman_flags: u8,
+    prefix_bits: u32,
+    writer: &mut Writer<'_>,
+) -> Result<(), CodecError> {
+    let huffman_len = huffman_codes::measure_encoded_len(plain);
+    if huffman_len >= plain.len() {
+        encode_prefixed_integer(writer, plain_flags, prefix_bits, plain.len() as u64)?;
+        return writer.write_bytes(plain);
+    }
+    // 符号化してからでないと長さが書けない。ヘッダはセッション確立時に 1 度しか
+    // 組み立てないので、ここでの確保は割に合う。
+    let mut encoded = Vec::with_capacity(huffman_len);
+    huffman_codes::encode(plain, &mut encoded);
+    encode_prefixed_integer(writer, huffman_flags, prefix_bits, encoded.len() as u64)?;
+    writer.write_bytes(&encoded)
 }
 
 /// N ビット前置整数を書く (RFC 7541 §5.1)。
@@ -200,14 +230,27 @@ fn decode_prefixed_integer(
     }
 }
 
-/// 文字列リテラルを読む。ハフマン符号化されていれば拒否する。
-fn decode_string<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], CodecError> {
+/// 文字列リテラルを読む。ハフマン符号化されていれば復号する。
+fn decode_string<'a>(reader: &mut Reader<'a>) -> Result<Cow<'a, [u8]>, CodecError> {
     let (len, first_byte) = decode_prefixed_integer(reader, 7)?;
-    if first_byte & 0x80 != 0 {
-        return Err(CodecError::UnsupportedHuffman);
-    }
+    read_literal(reader, len, first_byte & 0x80 != 0)
+}
+
+/// 長さぶんを読み、必要ならハフマン復号する。
+fn read_literal<'a>(
+    reader: &mut Reader<'a>,
+    len: u64,
+    is_huffman: bool,
+) -> Result<Cow<'a, [u8]>, CodecError> {
     let len = usize::try_from(len).map_err(|_| CodecError::UnexpectedEnd)?;
-    reader.read_bytes(len)
+    let raw = reader.read_bytes(len)?;
+    if !is_huffman {
+        return Ok(Cow::Borrowed(raw));
+    }
+    // ハフマンは最短 5 ビット/文字なので、復号後は最大で入力の 8/5 倍強になる。
+    let mut decoded = Vec::with_capacity(len * 8 / 5 + 1);
+    huffman_codes::decode(raw, &mut decoded)?;
+    Ok(Cow::Owned(decoded))
 }
 
 /// フィールド行を 1 つ復号する。
@@ -234,7 +277,10 @@ fn decode_indexed_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, Co
         return Err(CodecError::MalformedField);
     }
     let (name, value) = find_static_entry(index).ok_or(CodecError::MalformedField)?;
-    Ok(FieldLine { name: name.as_bytes(), value: value.as_bytes() })
+    Ok(FieldLine {
+        name: Cow::Borrowed(name.as_bytes()),
+        value: Cow::Borrowed(value.as_bytes()),
+    })
 }
 
 /// 名前参照 + 値リテラルのフィールド行を読む。
@@ -244,17 +290,13 @@ fn decode_named_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, Code
         return Err(CodecError::MalformedField);
     }
     let (name, _) = find_static_entry(index).ok_or(CodecError::MalformedField)?;
-    Ok(FieldLine { name: name.as_bytes(), value: decode_string(reader)? })
+    Ok(FieldLine { name: Cow::Borrowed(name.as_bytes()), value: decode_string(reader)? })
 }
 
 /// 名前も値もリテラルのフィールド行を読む。
 fn decode_literal_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, CodecError> {
     let (name_len, first_byte) = decode_prefixed_integer(reader, 3)?;
-    if first_byte & 0b0000_1000 != 0 {
-        return Err(CodecError::UnsupportedHuffman);
-    }
-    let name_len = usize::try_from(name_len).map_err(|_| CodecError::UnexpectedEnd)?;
-    let name = reader.read_bytes(name_len)?;
+    let name = read_literal(reader, name_len, first_byte & 0b0000_1000 != 0)?;
     Ok(FieldLine { name, value: decode_string(reader)? })
 }
 
@@ -288,10 +330,11 @@ impl<'a> Iterator for FieldIterator<'a> {
 pub fn find_status(block: &[u8]) -> Result<u16, CodecError> {
     for line in FieldIterator::new(block)? {
         let line = line?;
-        if line.name != b":status" {
+        if line.name.as_ref() != b":status" {
             continue;
         }
-        let text = core::str::from_utf8(line.value).map_err(|_| CodecError::MalformedField)?;
+        let text =
+            core::str::from_utf8(line.value.as_ref()).map_err(|_| CodecError::MalformedField)?;
         return text.parse().map_err(|_| CodecError::MalformedField);
     }
     Err(CodecError::MalformedField)
@@ -301,6 +344,20 @@ pub fn find_status(block: &[u8]) -> Result<u16, CodecError> {
 mod tests {
     use super::*;
 
+    /// フィールドセクションを `(名前, 値)` の並びへ展開する。
+    fn read_pairs(block: &[u8]) -> Vec<(String, String)> {
+        FieldIterator::new(block)
+            .expect("valid prefix")
+            .map(|line| {
+                let line = line.expect("valid line");
+                (
+                    String::from_utf8(line.name.to_vec()).expect("utf8"),
+                    String::from_utf8(line.value.to_vec()).expect("utf8"),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn round_trips_an_indexed_field() {
         let mut buffer = [0u8; 32];
@@ -309,11 +366,10 @@ mod tests {
         encode_indexed_field(static_indexes::METHOD_CONNECT, &mut writer).expect("room");
         let written = writer.to_position();
 
-        let lines: Vec<FieldLine<'_>> = FieldIterator::new(&buffer[..written])
-            .expect("valid prefix")
-            .map(|line| line.expect("valid line"))
-            .collect();
-        assert_eq!(lines, vec![FieldLine { name: b":method", value: b"CONNECT" }]);
+        assert_eq!(
+            read_pairs(&buffer[..written]),
+            vec![(":method".to_string(), "CONNECT".to_string())]
+        );
     }
 
     #[test]
@@ -325,11 +381,10 @@ mod tests {
             .expect("room");
         let written = writer.to_position();
 
-        let lines: Vec<FieldLine<'_>> = FieldIterator::new(&buffer[..written])
-            .expect("valid prefix")
-            .map(|line| line.expect("valid line"))
-            .collect();
-        assert_eq!(lines, vec![FieldLine { name: b":authority", value: b"example.com:4433" }]);
+        assert_eq!(
+            read_pairs(&buffer[..written]),
+            vec![(":authority".to_string(), "example.com:4433".to_string())]
+        );
     }
 
     #[test]
@@ -340,11 +395,10 @@ mod tests {
         encode_literal_field(":protocol", "webtransport", &mut writer).expect("room");
         let written = writer.to_position();
 
-        let lines: Vec<FieldLine<'_>> = FieldIterator::new(&buffer[..written])
-            .expect("valid prefix")
-            .map(|line| line.expect("valid line"))
-            .collect();
-        assert_eq!(lines, vec![FieldLine { name: b":protocol", value: b"webtransport" }]);
+        assert_eq!(
+            read_pairs(&buffer[..written]),
+            vec![(":protocol".to_string(), "webtransport".to_string())]
+        );
     }
 
     #[test]
@@ -436,18 +490,69 @@ mod tests {
     }
 
     #[test]
-    fn reports_a_huffman_coded_value_as_unsupported() {
+    fn chooses_huffman_when_it_is_shorter_and_reads_it_back() {
+        // "www.example.com" はハフマンで 12 バイト、そのままだと 15 バイト。
+        // ブラウザが送ってくる形と同じで、H ビットが立つ。
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        encode_named_field(static_indexes::AUTHORITY, "www.example.com", &mut writer)
+            .expect("room");
+        let written = writer.to_position();
+
+        // 前置部 2 バイトの後が名前参照、その次が値リテラルの先頭バイト。
+        assert_eq!(buffer[2], 0b0101_0000, "name reference to static index 0");
+        assert_eq!(buffer[3], 0x80 | 12, "huffman flag set with length 12");
+
+        assert_eq!(
+            read_pairs(&buffer[..written]),
+            vec![(":authority".to_string(), "www.example.com".to_string())]
+        );
+    }
+
+    #[test]
+    fn leaves_a_value_plain_when_huffman_would_not_help() {
+        // 3 桁の状態コードはハフマンでも縮まないので、そのまま書く。
+        let mut buffer = [0u8; 32];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        encode_named_field(static_indexes::STATUS_200, "404", &mut writer).expect("room");
+        let written = writer.to_position();
+
+        assert_eq!(buffer[3] & 0x80, 0, "huffman flag must stay clear");
+        assert_eq!(find_status(&buffer[..written]).expect("has status"), 404);
+    }
+
+    #[test]
+    fn reads_a_huffman_coded_field_name() {
+        // 名前もハフマンで来ることがある。":protocol" は 9 バイトが 7 バイトになる。
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        encode_literal_field(":protocol", "webtransport", &mut writer).expect("room");
+        let written = writer.to_position();
+
+        assert_eq!(buffer[2] & 0b0000_1000, 0b0000_1000, "name carries the huffman flag");
+        assert_eq!(
+            read_pairs(&buffer[..written]),
+            vec![(":protocol".to_string(), "webtransport".to_string())]
+        );
+    }
+
+    #[test]
+    fn rejects_a_value_whose_huffman_bits_are_malformed() {
         let mut buffer = [0u8; 16];
         let mut writer = Writer::new(&mut buffer);
         encode_section_prefix(&mut writer).expect("room");
-        // 名前参照 + ハフマンフラグ付きの値。
+        // 名前参照 + H=1、中身は 0 埋め。0 の並びはどの記号にもならず、
+        // パディングとしても全 1 でないため拒否される。
         writer.write_u8(0b0101_0000).expect("room");
         writer.write_u8(0x83).expect("room");
         writer.write_bytes(&[0x00, 0x00, 0x00]).expect("room");
         let written = writer.to_position();
 
         let mut lines = FieldIterator::new(&buffer[..written]).expect("valid prefix");
-        assert_eq!(lines.next(), Some(Err(CodecError::UnsupportedHuffman)));
+        assert_eq!(lines.next(), Some(Err(CodecError::MalformedField)));
     }
 
     #[test]

@@ -1,0 +1,14 @@
+//! quinn のストリーム上で HTTP/3 を駆動する。
+//!
+//! [`codecs::http3_frames`] がバイト列の形を決めるのに対し、こちらは実際に
+//! quinn のストリームへ読み書きする非同期の手続きを持つ。
+//!
+//! [`codecs::http3_frames`]: crate::infrastructure::codecs::http3_frames
+
+pub mod connect_requests;
+pub mod control_streams;
+pub mod readers;
+
+pub use connect_requests::send_connect_request;
+pub use control_streams::{open_control_stream, read_peer_settings};
+pub use readers::{read_frame, read_var_int};

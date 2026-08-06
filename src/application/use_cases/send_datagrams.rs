@@ -106,14 +106,14 @@ mod tests {
         let session_id = SessionId::try_from_quarter_id(1).expect("client bidi");
         let session = Session::begin(session_id);
         let mut buffer = [0u8; 32];
-        assert_eq!(send_datagram(&session, b"hello", &mut buffer), Err(Error::Closed));
+        assert!(matches!(send_datagram(&session, b"hello", &mut buffer), Err(Error::Closed)));
     }
 
     #[test]
     fn refuses_to_send_when_the_peer_declined_datagrams() {
         let session = establish_session(1, false);
         let mut buffer = [0u8; 32];
-        assert_eq!(send_datagram(&session, b"hello", &mut buffer), Err(Error::Closed));
+        assert!(matches!(send_datagram(&session, b"hello", &mut buffer), Err(Error::Closed)));
     }
 
     #[test]

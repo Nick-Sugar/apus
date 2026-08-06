@@ -1,108 +1,23 @@
 //! ドメインのエラー表現。
 //!
-//! すべて `Copy` で保持コストが小さい。ヒープ確保を伴う `Box<dyn Error>` は使わない。
+//! QUIC と TLS の失敗は quinn / rustls の型をそのまま包む。独自コードへ潰すと
+//! 原因の切り分けができなくなるため、[`std::error::Error::source`] で元の型まで
+//! 辿れるようにしておく。
 
 use core::fmt;
 
 /// クレート共通の [`core::result::Result`] エイリアス。
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// QUIC トランスポートエラーコード (RFC 9000 §20.1)。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TransportErrorCode {
-    /// 0x00 正常終了。
-    NoError,
-    /// 0x01 実装内部の障害。
-    InternalError,
-    /// 0x02 接続の受け入れ拒否。
-    ConnectionRefused,
-    /// 0x03 フロー制御の上限超過。
-    FlowControlError,
-    /// 0x04 ストリーム数の上限超過。
-    StreamLimitError,
-    /// 0x05 終了済みストリームへの操作。
-    StreamStateError,
-    /// 0x06 最終サイズと矛盾する受信。
-    FinalSizeError,
-    /// 0x07 フレームの符号化違反。
-    FrameEncodingError,
-    /// 0x08 トランスポートパラメータの違反。
-    TransportParameterError,
-    /// 0x09 コネクション ID の上限超過。
-    ConnectionIdLimitError,
-    /// 0x0a プロトコル違反全般。
-    ProtocolViolation,
-    /// 0x0b 無効なトークン。
-    InvalidToken,
-    /// 0x0c アプリケーション層由来の終了。
-    ApplicationError,
-    /// 0x0d 暗号バッファの上限超過。
-    CryptoBufferExceeded,
-    /// 0x0e 鍵更新の失敗。
-    KeyUpdateError,
-    /// 0x0f AEAD 限界到達。
-    AeadLimitReached,
-    /// 0x10 経路の探索に失敗。
-    NoViablePath,
-    /// 0x0100-0x01ff TLS アラートを載せたコード。
-    CryptoError(u8),
-}
-
-impl TransportErrorCode {
-    /// ワイヤ上の 62 ビット整数値へ変換する。
-    pub const fn to_u64(self) -> u64 {
-        match self {
-            Self::NoError => 0x00,
-            Self::InternalError => 0x01,
-            Self::ConnectionRefused => 0x02,
-            Self::FlowControlError => 0x03,
-            Self::StreamLimitError => 0x04,
-            Self::StreamStateError => 0x05,
-            Self::FinalSizeError => 0x06,
-            Self::FrameEncodingError => 0x07,
-            Self::TransportParameterError => 0x08,
-            Self::ConnectionIdLimitError => 0x09,
-            Self::ProtocolViolation => 0x0a,
-            Self::InvalidToken => 0x0b,
-            Self::ApplicationError => 0x0c,
-            Self::CryptoBufferExceeded => 0x0d,
-            Self::KeyUpdateError => 0x0e,
-            Self::AeadLimitReached => 0x0f,
-            Self::NoViablePath => 0x10,
-            Self::CryptoError(alert) => 0x0100 | alert as u64,
-        }
-    }
-
-    /// ワイヤ上の整数値から復元する。未知のコードは [`None`]。
-    pub const fn from_u64(code: u64) -> Option<Self> {
-        let known = match code {
-            0x00 => Self::NoError,
-            0x01 => Self::InternalError,
-            0x02 => Self::ConnectionRefused,
-            0x03 => Self::FlowControlError,
-            0x04 => Self::StreamLimitError,
-            0x05 => Self::StreamStateError,
-            0x06 => Self::FinalSizeError,
-            0x07 => Self::FrameEncodingError,
-            0x08 => Self::TransportParameterError,
-            0x09 => Self::ConnectionIdLimitError,
-            0x0a => Self::ProtocolViolation,
-            0x0b => Self::InvalidToken,
-            0x0c => Self::ApplicationError,
-            0x0d => Self::CryptoBufferExceeded,
-            0x0e => Self::KeyUpdateError,
-            0x0f => Self::AeadLimitReached,
-            0x10 => Self::NoViablePath,
-            0x0100..=0x01ff => Self::CryptoError((code & 0xff) as u8),
-            _ => return None,
-        };
-        Some(known)
-    }
-}
-
-/// HTTP/3 エラーコード (RFC 9114 §8.1) のうち本実装が送出するもの。
+/// HTTP/3 エラーコード。
+///
+/// 値は IANA の "HTTP/3 Error Codes" レジストリに従う。0x0108 以降は名前と値が
+/// 一段ずれやすい (`H3_ID_ERROR` が 0x0108 で `H3_SETTINGS_ERROR` は 0x0109) ので、
+/// 各項に値を明記してある。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Http3ErrorCode {
+    /// 0x0033 データグラムの扱いに関する違反。
+    DatagramError,
     /// 0x0100 正常終了。
     NoError,
     /// 0x0101 一般的なプロトコル違反。
@@ -119,18 +34,31 @@ pub enum Http3ErrorCode {
     FrameError,
     /// 0x0107 送信レートが過大。
     ExcessiveLoad,
-    /// 0x0108 SETTINGS の内容が不正。
+    /// 0x0108 プッシュ ID かストリーム ID が不正。
+    IdError,
+    /// 0x0109 SETTINGS の内容が不正。
     SettingsError,
-    /// 0x010a メッセージが不正。
+    /// 0x010a 制御ストリームの最初のフレームが SETTINGS ではなかった。
+    MissingSettings,
+    /// 0x010b 未処理のリクエストを拒否した。
+    RequestRejected,
+    /// 0x010c リクエストが取り消された。
+    RequestCancelled,
+    /// 0x010d メッセージが完結する前にストリームが閉じた。
+    RequestIncomplete,
+    /// 0x010e リクエストまたはレスポンスが不正。
     MessageError,
-    /// 0x010b CONNECT 先への接続に失敗。
+    /// 0x010f CONNECT 先への接続に失敗。
     ConnectError,
+    /// 0x0110 HTTP/3 では処理できないため下位バージョンへ退避すべき。
+    VersionFallback,
 }
 
 impl Http3ErrorCode {
     /// ワイヤ上の 62 ビット整数値へ変換する。
     pub const fn to_u64(self) -> u64 {
         match self {
+            Self::DatagramError => 0x0033,
             Self::NoError => 0x0100,
             Self::GeneralProtocolError => 0x0101,
             Self::InternalError => 0x0102,
@@ -139,9 +67,15 @@ impl Http3ErrorCode {
             Self::FrameUnexpected => 0x0105,
             Self::FrameError => 0x0106,
             Self::ExcessiveLoad => 0x0107,
-            Self::SettingsError => 0x0108,
-            Self::MessageError => 0x010a,
-            Self::ConnectError => 0x010b,
+            Self::IdError => 0x0108,
+            Self::SettingsError => 0x0109,
+            Self::MissingSettings => 0x010a,
+            Self::RequestRejected => 0x010b,
+            Self::RequestCancelled => 0x010c,
+            Self::RequestIncomplete => 0x010d,
+            Self::MessageError => 0x010e,
+            Self::ConnectError => 0x010f,
+            Self::VersionFallback => 0x0110,
         }
     }
 }
@@ -163,48 +97,60 @@ pub enum CodecError {
     UnsupportedHuffman,
 }
 
-/// 暗号処理で起きうる失敗。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CryptoError {
-    /// AEAD の認証タグが一致しない。
-    AuthenticationFailed,
-    /// 鍵・ノンス・タグの長さが不正。
-    InvalidKeyMaterial,
-    /// 鍵共有の結果がゼロ (低次数点)。
-    DegenerateSharedSecret,
-    /// 単一の鍵で保護できる上限に達した (RFC 9001 §6.6)。
-    ConfidentialityLimitReached,
-    /// 復号失敗の許容回数を超えた (RFC 9001 §6.6)。
-    IntegrityLimitReached,
-}
-
 /// クレート全体で共有するエラー型。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub enum Error {
     /// 符号化・復号の失敗。
     Codec(CodecError),
-    /// 暗号処理の失敗。
-    Crypto(CryptoError),
-    /// QUIC トランスポート層のプロトコル違反。
-    Transport(TransportErrorCode),
     /// HTTP/3 層のプロトコル違反。
     Http3(Http3ErrorCode),
-    /// アプリケーション定義のコードによる終了。
-    Application(u64),
-    /// 相手からの応答が時間内に得られなかった。
-    TimedOut,
+    /// WebTransport のアプリケーション定義コードによる終了。
+    Application(u32),
+    /// 相手が WebTransport に必要な SETTINGS を出さなかった。
+    WebTransportUnsupported,
     /// すでに閉じられたオブジェクトへの操作。
     Closed,
-    /// フロー制御・ストリーム数の上限により今は実行できない。
-    WouldBlock,
-    /// ソケット I/O の失敗。詳細は種別のみ保持する。
-    Io(std::io::ErrorKind),
+    /// TLS 設定の組み立てに失敗した。
+    Tls(rustls::Error),
+    /// QUIC の初期暗号スイートが利用できない。
+    NoInitialCipherSuite,
+    /// 接続の開始に失敗した。
+    Connect(quinn::ConnectError),
+    /// 接続が失われた、または相手に閉じられた。
+    Connection(quinn::ConnectionError),
+    /// ストリームへの書き込みに失敗した。
+    Write(quinn::WriteError),
+    /// ストリームからの読み出しに失敗した。
+    Read(quinn::ReadError),
+    /// 決まった長さを読み切る前にストリームが尽きた。
+    ReadExact(quinn::ReadExactError),
+    /// ストリームの読み切りに失敗した。
+    ReadToEnd(quinn::ReadToEndError),
+    /// すでに閉じたストリームを操作した。
+    ClosedStream(quinn::ClosedStream),
+    /// 相手が受信を打ち切ったかを待てなかった。
+    Stopped(quinn::StoppedError),
+    /// データグラムの送出に失敗した。
+    Datagram(quinn::SendDatagramError),
+    /// ソケットの束縛など、下回りの I/O に失敗した。
+    Io(std::io::Error),
 }
 
 impl Error {
-    /// このエラーを一時的なものとして再試行してよいか判定する。
-    pub const fn is_transient(self) -> bool {
-        matches!(self, Self::WouldBlock | Self::Io(std::io::ErrorKind::WouldBlock))
+    /// 接続が正常に閉じられたことによる失敗かを判定する。
+    ///
+    /// 相手が明示的に閉じた場合と、こちらが閉じた後の操作を区別せずに扱いたい
+    /// 場面で使う。
+    pub fn is_closed(&self) -> bool {
+        matches!(
+            self,
+            Self::Closed
+                | Self::Connection(
+                    quinn::ConnectionError::ApplicationClosed(_)
+                        | quinn::ConnectionError::LocallyClosed
+                )
+                | Self::Write(quinn::WriteError::ClosedStream)
+        )
     }
 }
 
@@ -214,27 +160,75 @@ impl From<CodecError> for Error {
     }
 }
 
-impl From<CryptoError> for Error {
-    fn from(error: CryptoError) -> Self {
-        Self::Crypto(error)
-    }
-}
-
-impl From<TransportErrorCode> for Error {
-    fn from(code: TransportErrorCode) -> Self {
-        Self::Transport(code)
-    }
-}
-
 impl From<Http3ErrorCode> for Error {
     fn from(code: Http3ErrorCode) -> Self {
         Self::Http3(code)
     }
 }
 
+impl From<rustls::Error> for Error {
+    fn from(error: rustls::Error) -> Self {
+        Self::Tls(error)
+    }
+}
+
+impl From<quinn::ConnectError> for Error {
+    fn from(error: quinn::ConnectError) -> Self {
+        Self::Connect(error)
+    }
+}
+
+impl From<quinn::ConnectionError> for Error {
+    fn from(error: quinn::ConnectionError) -> Self {
+        Self::Connection(error)
+    }
+}
+
+impl From<quinn::WriteError> for Error {
+    fn from(error: quinn::WriteError) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl From<quinn::ReadError> for Error {
+    fn from(error: quinn::ReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl From<quinn::ReadExactError> for Error {
+    fn from(error: quinn::ReadExactError) -> Self {
+        Self::ReadExact(error)
+    }
+}
+
+impl From<quinn::ClosedStream> for Error {
+    fn from(error: quinn::ClosedStream) -> Self {
+        Self::ClosedStream(error)
+    }
+}
+
+impl From<quinn::StoppedError> for Error {
+    fn from(error: quinn::StoppedError) -> Self {
+        Self::Stopped(error)
+    }
+}
+
+impl From<quinn::ReadToEndError> for Error {
+    fn from(error: quinn::ReadToEndError) -> Self {
+        Self::ReadToEnd(error)
+    }
+}
+
+impl From<quinn::SendDatagramError> for Error {
+    fn from(error: quinn::SendDatagramError) -> Self {
+        Self::Datagram(error)
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::Io(error.kind())
+        Self::Io(error)
     }
 }
 
@@ -242,44 +236,117 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Codec(error) => write!(formatter, "codec error: {error:?}"),
-            Self::Crypto(error) => write!(formatter, "crypto error: {error:?}"),
-            Self::Transport(code) => {
-                write!(formatter, "quic transport error {:#x} ({code:?})", code.to_u64())
-            }
             Self::Http3(code) => write!(formatter, "http/3 error {:#x} ({code:?})", code.to_u64()),
             Self::Application(code) => write!(formatter, "application error {code:#x}"),
-            Self::TimedOut => formatter.write_str("operation timed out"),
+            Self::WebTransportUnsupported => {
+                formatter.write_str("peer did not advertise webtransport support")
+            }
             Self::Closed => formatter.write_str("object is closed"),
-            Self::WouldBlock => formatter.write_str("operation would block"),
-            Self::Io(kind) => write!(formatter, "io error: {kind}"),
+            Self::Tls(error) => write!(formatter, "tls configuration error: {error}"),
+            Self::NoInitialCipherSuite => {
+                formatter.write_str("the initial cipher suite is unavailable")
+            }
+            Self::Connect(error) => write!(formatter, "connect error: {error}"),
+            Self::Connection(error) => write!(formatter, "connection error: {error}"),
+            Self::Write(error) => write!(formatter, "stream write error: {error}"),
+            Self::Read(error) => write!(formatter, "stream read error: {error}"),
+            Self::ReadExact(error) => write!(formatter, "stream read error: {error}"),
+            Self::ReadToEnd(error) => write!(formatter, "stream read error: {error}"),
+            Self::ClosedStream(error) => write!(formatter, "stream is closed: {error}"),
+            Self::Stopped(error) => write!(formatter, "stream stop status unavailable: {error}"),
+            Self::Datagram(error) => write!(formatter, "datagram error: {error}"),
+            Self::Io(error) => write!(formatter, "io error: {error}"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Tls(error) => Some(error),
+            Self::Connect(error) => Some(error),
+            Self::Connection(error) => Some(error),
+            Self::Write(error) => Some(error),
+            Self::Read(error) => Some(error),
+            Self::ReadExact(error) => Some(error),
+            Self::ReadToEnd(error) => Some(error),
+            Self::ClosedStream(error) => Some(error),
+            Self::Stopped(error) => Some(error),
+            Self::Datagram(error) => Some(error),
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn maps_transport_codes_round_trip() {
-        for code in 0x00..=0x10u64 {
-            let parsed = TransportErrorCode::from_u64(code).expect("known code");
-            assert_eq!(parsed.to_u64(), code);
-        }
+    fn maps_http3_codes_to_their_iana_values() {
+        // 0x0108 以降は名前と値の対応を取り違えやすい。レジストリの値で固定する。
+        assert_eq!(Http3ErrorCode::NoError.to_u64(), 0x0100);
+        assert_eq!(Http3ErrorCode::IdError.to_u64(), 0x0108);
+        assert_eq!(Http3ErrorCode::SettingsError.to_u64(), 0x0109);
+        assert_eq!(Http3ErrorCode::MissingSettings.to_u64(), 0x010a);
+        assert_eq!(Http3ErrorCode::MessageError.to_u64(), 0x010e);
+        assert_eq!(Http3ErrorCode::ConnectError.to_u64(), 0x010f);
+        assert_eq!(Http3ErrorCode::VersionFallback.to_u64(), 0x0110);
     }
 
     #[test]
-    fn maps_crypto_alert_into_reserved_range() {
-        let code = TransportErrorCode::CryptoError(0x2f);
-        assert_eq!(code.to_u64(), 0x012f);
-        assert_eq!(TransportErrorCode::from_u64(0x012f), Some(code));
+    fn assigns_a_distinct_value_to_every_code() {
+        let codes = [
+            Http3ErrorCode::DatagramError,
+            Http3ErrorCode::NoError,
+            Http3ErrorCode::GeneralProtocolError,
+            Http3ErrorCode::InternalError,
+            Http3ErrorCode::StreamCreationError,
+            Http3ErrorCode::ClosedCriticalStream,
+            Http3ErrorCode::FrameUnexpected,
+            Http3ErrorCode::FrameError,
+            Http3ErrorCode::ExcessiveLoad,
+            Http3ErrorCode::IdError,
+            Http3ErrorCode::SettingsError,
+            Http3ErrorCode::MissingSettings,
+            Http3ErrorCode::RequestRejected,
+            Http3ErrorCode::RequestCancelled,
+            Http3ErrorCode::RequestIncomplete,
+            Http3ErrorCode::MessageError,
+            Http3ErrorCode::ConnectError,
+            Http3ErrorCode::VersionFallback,
+        ];
+        let mut values: Vec<u64> = codes.iter().map(|code| code.to_u64()).collect();
+        values.sort_unstable();
+        let count = values.len();
+        values.dedup();
+        assert_eq!(values.len(), count);
     }
 
     #[test]
-    fn rejects_unassigned_transport_codes() {
-        assert_eq!(TransportErrorCode::from_u64(0x11), None);
-        assert_eq!(TransportErrorCode::from_u64(0x0200), None);
+    fn exposes_the_underlying_error_as_a_source() {
+        use std::error::Error as _;
+        let error = Error::Connection(quinn::ConnectionError::LocallyClosed);
+        assert!(error.source().is_some());
+
+        let codec = Error::Codec(CodecError::UnexpectedEnd);
+        assert!(codec.source().is_none());
+    }
+
+    #[test]
+    fn recognises_the_ways_a_connection_ends_normally() {
+        assert!(Error::Closed.is_closed());
+        assert!(Error::Connection(quinn::ConnectionError::LocallyClosed).is_closed());
+        assert!(Error::Write(quinn::WriteError::ClosedStream).is_closed());
+        assert!(!Error::Codec(CodecError::UnexpectedEnd).is_closed());
+        assert!(!Error::Connection(quinn::ConnectionError::TimedOut).is_closed());
+    }
+
+    #[test]
+    fn keeps_the_message_readable_for_each_variant() {
+        let rendered = format!("{}", Error::WebTransportUnsupported);
+        assert!(rendered.contains("webtransport"));
+        assert!(format!("{}", Error::Http3(Http3ErrorCode::SettingsError)).contains("0x109"));
     }
 }

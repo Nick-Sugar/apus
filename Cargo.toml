@@ -1,26 +1,35 @@
 [package]
 name = "rustport"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.87"
-description = "Dependency-free WebTransport (HTTP/3 over QUIC) library built on std::net"
+description = "WebTransport (HTTP/3 over QUIC) client built on quinn and rustls"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Nick-Sugar/rustport"
 keywords = ["webtransport", "quic", "http3", "networking"]
 categories = ["network-programming"]
 
-# 依存はゼロ。トランスポートは std::net::UdpSocket のみを使う。
 [dependencies]
+# QUIC トランスポート。TLS は rustls、ランタイムは tokio。
+# platform-verifier と bloom は使わないので既定機能を切って必要なものだけ入れる。
+quinn = { version = "0.11.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-ring",
+    "log",
+] }
+# quinn が使うものと同じ rustls。プロバイダは ring に固定する。
+# 両方のクレートで機能が食い違うと、プロセス既定のプロバイダが決まらず実行時に落ちる。
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "logging"] }
+# Mozilla のルート証明書。OS の証明書ストアに依存しない既定の信頼点。
+webpki-roots = "1.0"
+# quinn のデータグラム API が要求する。
+bytes = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-
-[features]
-default = ["clients", "servers"]
-clients = []
-servers = []
-# サーバ証明書の検証を省く実装を有効にする。中間者攻撃を検出できなくなるため、
-# ローカルのテストサーバ以外では使わないこと。
-dangerous-no-verification = []
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# 結合テストのサーバに使う自己署名証明書を作る。
+rcgen = "0.14"
 
 [profile.release]
 opt-level = "z"

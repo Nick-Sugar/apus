@@ -8,6 +8,7 @@
 pub mod buffers;
 pub mod capsules;
 pub mod http3_frames;
+pub mod huffman_codes;
 pub mod qpack;
 pub mod var_ints;
 

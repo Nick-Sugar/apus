@@ -85,10 +85,10 @@ fn parse_connect_request(block: &[u8]) -> Result<ConnectRequest> {
     let mut request = ConnectRequest::default();
     for line in FieldIterator::new(block)? {
         let line = line?;
-        let Ok(value) = core::str::from_utf8(line.value) else {
+        let Ok(value) = core::str::from_utf8(line.value.as_ref()) else {
             return Err(Error::Http3(Http3ErrorCode::MessageError));
         };
-        assign_field(&mut request, line.name, value);
+        assign_field(&mut request, line.name.as_ref(), value);
     }
     Ok(request)
 }

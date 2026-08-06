@@ -15,6 +15,8 @@ pub mod curves;
 pub mod hashes;
 pub mod kdfs;
 pub mod macs;
+pub mod modular_arithmetics;
+pub mod p256s;
 pub mod packet_keys;
 pub mod stream_ciphers;
 

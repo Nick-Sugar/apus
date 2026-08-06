@@ -35,7 +35,7 @@
 //! infrastructure  ワイヤフォーマットのコーデックと、quinn / rustls との境界。
 //! ```
 //!
-//! ## 使い方
+//! ## クライアント
 //!
 //! ```no_run
 //! use rustport::{SessionConfig, WebTransportClient};
@@ -53,6 +53,34 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## サーバ
+//!
+//! ```no_run
+//! use rustport::WebTransportServer;
+//! # use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+//!
+//! # async fn run(
+//! #     certificate_chain: Vec<CertificateDer<'static>>,
+//! #     private_key: PrivateKeyDer<'static>,
+//! # ) -> rustport::Result<()> {
+//! let address = "0.0.0.0:4433".parse().expect("valid address");
+//! let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
+//!
+//! while let Some(incoming) = server.accept().await {
+//!     let incoming = incoming?;
+//!     // 受け入れる前に `:path` や `origin` を見て判断できる。
+//!     if incoming.peek_request().path != "/echo" {
+//!         incoming.reject_and_close(404).await?;
+//!         continue;
+//!     }
+//!     let session = incoming.accept().await?;
+//!     let payload = session.read_datagram().await?;
+//!     session.send_datagram(&payload)?;
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 #![doc(html_root_url = "https://docs.rs/rustport/0.2.0")]
 #![warn(missing_docs)]
@@ -64,4 +92,7 @@ pub mod infrastructure;
 pub mod presentation;
 
 pub use domain::errors::{Error, Result};
-pub use presentation::{RecvStream, SendStream, Session, SessionConfig, WebTransportClient};
+pub use presentation::{
+    IncomingSession, RecvStream, SendStream, Session, SessionConfig, WebTransportClient,
+    WebTransportServer,
+};

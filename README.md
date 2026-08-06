@@ -1,8 +1,8 @@
 # rustport
 
-WebTransport (HTTP/3 over QUIC) のクライアント。QUIC は [quinn](https://github.com/quinn-rs/quinn)、
-TLS と証明書検証は [rustls](https://github.com/rustls/rustls) に委ね、本クレートは
-その上の層を担う。
+WebTransport (HTTP/3 over QUIC) のクライアントとサーバ。QUIC は
+[quinn](https://github.com/quinn-rs/quinn)、TLS と証明書検証は
+[rustls](https://github.com/rustls/rustls) に委ね、本クレートはその上の層を担う。
 
 ```toml
 [dependencies]
@@ -39,6 +39,8 @@ quinn は HTTP/3 を持たない。QUIC トランスポートまでで止まる�
 
 ## 使い方
 
+### クライアント
+
 ```rust
 use rustport::{SessionConfig, WebTransportClient};
 
@@ -65,6 +67,45 @@ async fn main() -> rustport::Result<()> {
     Ok(())
 }
 ```
+
+### サーバ
+
+```rust
+use rustport::WebTransportServer;
+
+#[tokio::main]
+async fn main() -> rustport::Result<()> {
+    let address = "0.0.0.0:4433".parse().expect("valid address");
+    let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
+
+    while let Some(incoming) = server.accept().await {
+        let incoming = incoming?;
+
+        // 受け入れる前に `:path` や `origin` を見て判断できる。
+        // 誰を通すかはライブラリが決めることではない。
+        if incoming.peek_request().path != "/echo" {
+            incoming.reject_and_close(404).await?;
+            continue;
+        }
+
+        let session = incoming.accept().await?;
+        tokio::spawn(async move {
+            while let Ok(payload) = session.read_datagram().await {
+                let _ = session.send_datagram(&payload);
+            }
+        });
+    }
+    Ok(())
+}
+```
+
+`IncomingSession` は `accept` か `reject` のどちらかを必ず呼ぶこと。どちらも
+呼ばずに捨てると、クライアントは応答を待ったままアイドルタイムアウトを迎える。
+
+`reject` は QUIC 接続を戻り値として返す。quinn は最後の `Connection` ハンドルが
+落ちた時点で接続を閉じるので、これを捨てるとクライアントが応答を読む前に切れ、
+拒否ではなく通信障害として見える。接続ごと終わらせてよければ `reject_and_close`
+を使う。
 
 名前解決は呼び出し側が行う。`address` は接続先の IP とポート、`SessionConfig` の
 `authority` は SNI と証明書照合に使うホスト名。分けてあるのは、どの A レコードへ
@@ -133,22 +174,32 @@ src/
 
 ### 動くもの
 
-セッションの確立、データグラム、双方向・単方向ストリーム、終了カプセル。
-本物の quinn サーバに対する結合テストで全経路を確認している。
+クライアントとサーバの両方。セッションの確立、データグラム、双方向・単方向
+ストリーム (両方向)、拒否、終了カプセル、生存確認。
 
 ### まだ動かないもの
 
-- **サーバ側。** 現状はクライアントのみ。quinn の `Endpoint::server` の上に同じ層を
-  積めば動くが、まだ書いていない。
-- **QPACK の動的テーブルとハフマン復号。** 送信は静的テーブル参照とリテラルのみ、
-  受信はハフマン符号化された文字列を [`CodecError::UnsupportedHuffman`] で拒否する。
-  応答の `:status` は通常静的テーブル参照で来るため実用上は動くが、任意のヘッダを
-  読むには足りない。
+- **ブラウザからの接続。** QPACK のハフマン復号が未実装のため。ブラウザは
+  `:authority` や `:path` をハフマン符号化して送るので、サーバがリクエストを
+  読めず [`CodecError::UnsupportedHuffman`] で失敗する。**本クレートのサーバは
+  いま本クレートのクライアントとしか話せない。** ブラウザ相手にするには
+  RFC 7541 Appendix B の符号表が要る。
+- **QPACK の動的テーブル。** 送信は静的テーブル参照とリテラルのみ。仕様上許される
+  ので相手が拒否することはないが、ヘッダは圧縮されない。
 - **複数セッションの多重化。** 1 接続 1 セッション。ドメイン層に
   `SessionRegistry` はあるが、presentation 層がまだ使っていない。
-- **サーバから開かれたストリームの取りこぼし。** `Session::accept_uni` は
-  WebTransport 以外の単方向ストリームを保持し続ける。QPACK ストリームを解釈しない
-  ための措置だが、解放されない。
+- **解釈しないストリームの解放。** `Session::accept_uni` は WebTransport 以外の
+  単方向ストリームを保持し続ける。落とすと `STOP_SENDING` が飛んで相手が接続を
+  切るための措置だが、解放もされない。
+- **GOAWAY。** 相手の制御ストリームは SETTINGS を読んだ後は読まない。サーバが
+  GOAWAY を送っても気づかない。
+
+### 既定のタイムアウト
+
+quinn の既定はアイドルタイムアウト 30 秒・生存確認なしで、無通信のセッションは
+30 秒で切れる。WebTransport は張りっぱなしが普通なので、本クレートは生存確認を
+10 秒間隔で有効にしている。変えたい場合は `with_tls_and_transport` /
+`bind_with_tls_and_transport` に `quinn::TransportConfig` を渡す。
 
 ---
 
@@ -158,18 +209,22 @@ src/
 cargo test
 ```
 
-126 テスト (単体 117 + 結合 8 + doc 1)。
+153 テスト (単体 133 + 結合 19 + doc 1)。結合テストは 2 系統ある。
 
-結合テストは自己署名証明書を持つ本物の quinn サーバをループバックに立て、TLS
-ハンドシェイクから終了カプセルまでを通す。サーバ側の HTTP/3 フレーム組み立ては
-クライアントと別経路で書いてある。同じコードを使うと「自分の解釈どうしで辻褄が
-合っているだけ」になり、仕様の取り違えを検出できないため。
-
-拒否経路も個別に確認している。
+**[tests/web_transport_sessions.rs](tests/web_transport_sessions.rs)** — クライアントを
+**手書きの quinn サーバ**と突き合わせる。HTTP/3 のフレーム組み立てをクライアントと
+別経路で書いてあるので、仕様の取り違えが両側で相殺されない。拒否経路も確認する。
 
 - SETTINGS に WebTransport を出さないサーバ
 - 拡張 CONNECT を 404 で拒否するサーバ
 - 信頼していない証明書を出すサーバ
+
+**[tests/client_server_sessions.rs](tests/client_server_sessions.rs)** — 本クレートの
+サーバと本クレートのクライアントを突き合わせる。片方だけでは見えない対称性を見る。
+
+- サーバが開いたストリームをクライアントが受け取れるか (逆も)
+- 拒否がクライアント側で `ConnectError` として見えるか
+- 生存確認が実際に接続を保つか (アイドル 1 秒設定で 2.5 秒放置)
 
 ```bash
 cargo clippy --all-targets

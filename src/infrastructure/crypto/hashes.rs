@@ -1,0 +1,242 @@
+//! SHA-256 (FIPS 180-4)。
+//!
+//! QUIC v1 の暗号スイートはいずれも SHA-256 を用いるため、SHA-384 は実装しない。
+
+/// ダイジェスト長。
+pub const DIGEST_LEN: usize = 32;
+
+/// 圧縮関数のブロック長。
+pub const BLOCK_LEN: usize = 64;
+
+/// ラウンド定数 (最初の 64 個の素数の立方根の小数部)。
+const ROUND_CONSTANTS: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// 初期ハッシュ値 (最初の 8 個の素数の平方根の小数部)。
+const INITIAL_STATE: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// SHA-256 の逐次計算器。
+#[derive(Clone, Debug)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; BLOCK_LEN],
+    buffered: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    /// 空の状態から開始する。
+    pub const fn new() -> Self {
+        Self { state: INITIAL_STATE, buffer: [0; BLOCK_LEN], buffered: 0, total_len: 0 }
+    }
+
+    /// 入力を追加する。何回に分けて渡しても結果は変わらない。
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.buffered > 0 {
+            let Some(rest) = self.drain_into_buffer(input) else {
+                return;
+            };
+            input = rest;
+        }
+        while input.len() >= BLOCK_LEN {
+            let (block, rest) = input.split_at(BLOCK_LEN);
+            self.compress(block);
+            input = rest;
+        }
+        self.buffer[..input.len()].copy_from_slice(input);
+        self.buffered = input.len();
+    }
+
+    /// 端数バッファを埋め、満杯になったら圧縮して残りの入力を返す。
+    ///
+    /// 入力を使い切ってもブロックが埋まらなかった場合は [`None`] を返す。呼び出し側は
+    /// 端数を保持したまま抜ける必要がある。
+    fn drain_into_buffer<'a>(&mut self, input: &'a [u8]) -> Option<&'a [u8]> {
+        let needed = BLOCK_LEN - self.buffered;
+        let taken = needed.min(input.len());
+        self.buffer[self.buffered..self.buffered + taken].copy_from_slice(&input[..taken]);
+        self.buffered += taken;
+        if self.buffered < BLOCK_LEN {
+            return None;
+        }
+        let block = self.buffer;
+        self.compress(&block);
+        self.buffered = 0;
+        Some(&input[taken..])
+    }
+
+    /// ダイジェストを確定する。
+    pub fn finish(mut self) -> [u8; DIGEST_LEN] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.append_padding();
+        self.append_length(bit_len);
+
+        let mut digest = [0u8; DIGEST_LEN];
+        for (chunk, word) in digest.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    /// 0x80 と 0 埋めを追加し、長さフィールドの直前まで進める。
+    fn append_padding(&mut self) {
+        self.buffer[self.buffered] = 0x80;
+        self.buffered += 1;
+        if self.buffered > BLOCK_LEN - 8 {
+            self.buffer[self.buffered..].fill(0);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffered = 0;
+        }
+        self.buffer[self.buffered..BLOCK_LEN - 8].fill(0);
+    }
+
+    /// ビット長を末尾 8 バイトに書いて最終ブロックを圧縮する。
+    fn append_length(&mut self, bit_len: u64) {
+        self.buffer[BLOCK_LEN - 8..].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+    }
+
+    /// 64 バイトブロックを圧縮する。
+    fn compress(&mut self, block: &[u8]) {
+        let schedule = expand_message_schedule(block);
+        let mut working = self.state;
+        for round in 0..64 {
+            apply_round(&mut working, schedule[round], ROUND_CONSTANTS[round]);
+        }
+        for (slot, value) in self.state.iter_mut().zip(working) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+}
+
+/// メッセージスケジュール W[0..64] を展開する。
+fn expand_message_schedule(block: &[u8]) -> [u32; 64] {
+    let mut schedule = [0u32; 64];
+    for (slot, chunk) in schedule[..16].iter_mut().zip(block.chunks_exact(4)) {
+        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    for index in 16..64 {
+        let s0 = mix_low(schedule[index - 15]);
+        let s1 = mix_high(schedule[index - 2]);
+        schedule[index] = schedule[index - 16]
+            .wrapping_add(s0)
+            .wrapping_add(schedule[index - 7])
+            .wrapping_add(s1);
+    }
+    schedule
+}
+
+/// 1 ラウンドぶん作業変数を回す。
+fn apply_round(working: &mut [u32; 8], word: u32, constant: u32) {
+    let [a, b, c, d, e, f, g, h] = *working;
+    let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let choose = (e & f) ^ (!e & g);
+    let temp1 = h
+        .wrapping_add(big_s1)
+        .wrapping_add(choose)
+        .wrapping_add(constant)
+        .wrapping_add(word);
+    let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let majority = (a & b) ^ (a & c) ^ (b & c);
+    let temp2 = big_s0.wrapping_add(majority);
+    *working = [temp1.wrapping_add(temp2), a, b, c, d.wrapping_add(temp1), e, f, g];
+}
+
+/// σ0: メッセージスケジュール展開の下位側の攪拌。
+const fn mix_low(word: u32) -> u32 {
+    word.rotate_right(7) ^ word.rotate_right(18) ^ (word >> 3)
+}
+
+/// σ1: メッセージスケジュール展開の上位側の攪拌。
+const fn mix_high(word: u32) -> u32 {
+    word.rotate_right(17) ^ word.rotate_right(19) ^ (word >> 10)
+}
+
+/// 単発でダイジェストを求める。
+pub fn compute_sha256(input: &[u8]) -> [u8; DIGEST_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16 進文字列をバイト列へ変換する。
+    fn decode_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn matches_the_empty_input_vector() {
+        assert_eq!(
+            compute_sha256(b"").to_vec(),
+            decode_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+    }
+
+    #[test]
+    fn matches_the_fips_one_block_vector() {
+        assert_eq!(
+            compute_sha256(b"abc").to_vec(),
+            decode_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+    }
+
+    #[test]
+    fn matches_the_fips_two_block_vector() {
+        let input = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(
+            compute_sha256(input).to_vec(),
+            decode_hex("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        );
+    }
+
+    #[test]
+    fn matches_the_million_a_vector() {
+        let mut hasher = Sha256::new();
+        for _ in 0..1000 {
+            hasher.update(&[b'a'; 1000]);
+        }
+        assert_eq!(
+            hasher.finish().to_vec(),
+            decode_hex("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+        );
+    }
+
+    #[test]
+    fn produces_the_same_digest_regardless_of_chunking() {
+        let input: Vec<u8> = (0..300u32).map(|value| value as u8).collect();
+        let single = compute_sha256(&input);
+        for chunk_size in [1usize, 7, 63, 64, 65, 128] {
+            let mut hasher = Sha256::new();
+            for chunk in input.chunks(chunk_size) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finish(), single, "chunk_size={chunk_size}");
+        }
+    }
+}

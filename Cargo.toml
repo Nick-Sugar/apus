@@ -1,0 +1,33 @@
+[package]
+name = "rustport"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Dependency-free WebTransport (HTTP/3 over QUIC) library built on std::net"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Nick-Sugar/rustport"
+keywords = ["webtransport", "quic", "http3", "networking"]
+categories = ["network-programming"]
+
+# 依存はゼロ。トランスポートは std::net::UdpSocket のみを使う。
+[dependencies]
+
+[dev-dependencies]
+
+[features]
+default = ["clients", "servers"]
+clients = []
+servers = []
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+needless_pass_by_value = "warn"

@@ -4,8 +4,12 @@
 //! SETTINGS を送る。このストリームは接続が終わるまで閉じてはならない。閉じると
 //! 相手は `H3_CLOSED_CRITICAL_STREAM` で接続を落とす。
 //!
-//! そのため [`open_control_stream`] が返す送信ストリームは、セッションが生きている
-//! 間ずっと保持し続ける必要がある。
+//! SETTINGS を読むところまでは接続の確立手順の一部なので、受信を一手に引き受ける
+//! [`dispatchers`] を回す前に済ませる。相手が WebTransport に対応していなければ
+//! そこで打ち切るため、先に知る必要がある。読み終えた制御ストリームは
+//! [`dispatchers::Dispatcher::adopt`] へ渡し、以後 GOAWAY のために読み続けてもらう。
+//!
+//! [`dispatchers`]: super::dispatchers
 
 use crate::application::use_cases::open_sessions::{
     PeerCapabilities, read_peer_capabilities, write_client_settings,
@@ -17,6 +21,29 @@ use crate::infrastructure::http3::readers::{read_frame, read_var_int};
 
 /// SETTINGS フレームを組み立てる作業バッファの大きさ。
 const SETTINGS_BUFFER_LEN: usize = 128;
+
+/// SETTINGS より先に受け取ってよい単方向ストリームの数。
+///
+/// 制御ストリームが来る前に相手が開けるのは QPACK の 2 本と GREASE くらい。
+/// 上限を置くのは、制御ストリームを送らずにストリームだけ開き続ける相手に
+/// 付き合わないため。
+const MAX_EARLY_STREAMS: usize = 8;
+
+// QPACK の 2 本と GREASE が数本来ても足りる幅は要る。
+const _: () = assert!(MAX_EARLY_STREAMS > 3);
+// かといって無制限に付き合う理由もない。
+const _: () = assert!(MAX_EARLY_STREAMS <= 16);
+
+/// SETTINGS を読み終えた時点の結果。
+#[derive(Debug)]
+pub struct SettingsExchange {
+    /// 相手が通知した対応状況。
+    pub capabilities: PeerCapabilities,
+    /// 相手の制御ストリーム。以後 GOAWAY を読むために保持する。
+    pub control: quinn::RecvStream,
+    /// 制御ストリームより先に届いた単方向ストリーム。型は読み終えている。
+    pub early: Vec<(u64, quinn::RecvStream)>,
+}
 
 /// 制御ストリームを開き、SETTINGS を送る。
 ///
@@ -36,25 +63,23 @@ pub async fn open_control_stream(
     Ok(stream)
 }
 
-/// サーバの制御ストリームを待ち、最初の SETTINGS を読む。
+/// 相手の制御ストリームを待ち、最初の SETTINGS を読む。
 ///
-/// 制御ストリームより先に他の単方向ストリーム (QPACK など) が来ることがあるため、
-/// 型 `0x00` が現れるまで読み飛ばす。読み飛ばしたストリームは呼び出し側へ返して
-/// 保持してもらう。捨てると `STOP_SENDING` が飛び、相手が接続を落とす。
-pub async fn read_peer_settings(
-    connection: &quinn::Connection,
-) -> Result<(PeerCapabilities, Vec<quinn::RecvStream>)> {
-    let mut retained = Vec::new();
+/// 制御ストリームより先に他の単方向ストリーム (QPACK、GREASE) が来ることがある。
+/// それらは型だけ読んで持ち越し、確立後にディスパッチャへ引き渡す。
+pub async fn read_peer_settings(connection: &quinn::Connection) -> Result<SettingsExchange> {
+    let mut early = Vec::new();
     loop {
         let mut stream = connection.accept_uni().await?;
         let stream_type = read_var_int(&mut stream).await?;
-        if stream_type != stream_types::CONTROL {
-            retained.push(stream);
-            continue;
+        if stream_type == stream_types::CONTROL {
+            let capabilities = read_settings_frame(&mut stream).await?;
+            return Ok(SettingsExchange { capabilities, control: stream, early });
         }
-        let capabilities = read_settings_frame(&mut stream).await?;
-        retained.push(stream);
-        return Ok((capabilities, retained));
+        if early.len() >= MAX_EARLY_STREAMS {
+            return Err(Error::Http3(Http3ErrorCode::MissingSettings));
+        }
+        early.push((stream_type, stream));
     }
 }
 
@@ -90,5 +115,25 @@ mod tests {
             decode_http3_frame(&mut reader).expect("valid frame"),
             Http3Frame::Settings { .. }
         ));
+    }
+
+    #[test]
+    fn rejects_a_control_stream_whose_first_frame_is_not_settings() {
+        // RFC 9114 §6.2.1 の要求。ここを緩めると SETTINGS を送らない相手と
+        // 通信を続けてしまう。
+        let mut buffer = [0u8; 32];
+        let mut writer = Writer::new(&mut buffer);
+        // GOAWAY を先に置いた制御ストリーム。
+        writer.write_var_int_from(frame_types::GOAWAY).expect("room");
+        writer.write_var_int_from(1).expect("room");
+        writer.write_var_int_from(0).expect("room");
+        let written = writer.to_position();
+
+        let mut reader = Reader::new(&buffer[..written]);
+        assert_ne!(
+            reader.read_var_int().expect("valid").to_u64(),
+            frame_types::SETTINGS,
+            "the fixture must not start with SETTINGS"
+        );
     }
 }

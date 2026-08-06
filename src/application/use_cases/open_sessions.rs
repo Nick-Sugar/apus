@@ -66,6 +66,11 @@ pub fn write_client_settings(
         (settings::ENABLE_CONNECT_PROTOCOL, 1),
         (settings::H3_DATAGRAM, 1),
         (settings::WEBTRANSPORT_MAX_SESSIONS, max_sessions),
+        // 動的テーブルを使わせない。既定も 0 だが、明示しておくと相手の実装が
+        // 既定値をどう扱うかに左右されない。容量 0 なら相手は挿入命令を送れず、
+        // こちらがブロックされることもない (RFC 9204 §3.2.2)。
+        (settings::QPACK_MAX_TABLE_CAPACITY, 0),
+        (settings::QPACK_BLOCKED_STREAMS, 0),
     ];
     let mut payload = [0u8; 64];
     let mut payload_writer = Writer::new(&mut payload);

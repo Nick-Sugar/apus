@@ -2,19 +2,16 @@
 //!
 //! W3C WebTransport の `WebTransport` インタフェースに対応する。
 //!
-//! # 保持しているストリーム
+//! 受信は接続側の振り分けを通る。セッションが直接 quinn を読むと、同じ接続に
+//! 載っている他のセッション宛のものを取りこぼす
+//! ([`crate::infrastructure::http3::dispatchers`])。
 //!
-//! セッションは 3 種類のストリームを、使わなくても開いたまま抱える。
+//! # CONNECT ストリーム
 //!
-//! - **CONNECT ストリーム** — これが閉じるとセッションが終わる
-//!   (draft-ietf-webtrans-http3 §5)。終了カプセルもここに書く。
-//! - **自分の制御ストリーム** — 閉じると相手が `H3_CLOSED_CRITICAL_STREAM` で
-//!   接続を落とす (RFC 9114 §6.2.1)。
-//! - **相手の単方向ストリームのうち解釈しないもの** — QPACK のエンコーダ /
-//!   デコーダストリームなど。落とすと `STOP_SENDING` が飛び、これも接続が落ちる。
+//! セッションは拡張 CONNECT を運んだ双方向ストリームに紐づく。そのストリームが
+//! 閉じるとセッションも終わる (draft-ietf-webtrans-http3 §5)。終了カプセルもここへ書く。
+//! 使わなくても開いたまま抱えるのはそのため。
 
-use crate::application::use_cases::open_sessions::PeerCapabilities;
-use crate::application::use_cases::receive_datagrams::read_datagram_payload;
 use crate::application::use_cases::send_datagrams::{measure_capacity, write_datagram_payload};
 use crate::domain::entities::sessions::{CloseInfo, Session as SessionEntity, SessionState};
 use crate::domain::errors::{Error, Result};
@@ -24,11 +21,11 @@ use crate::infrastructure::codecs::buffers::{Reader, Writer};
 use crate::infrastructure::codecs::capsules::{Capsule, CloseSession, encode_capsule};
 use crate::infrastructure::codecs::http3_frames::{
     encode_web_transport_stream_header, encode_web_transport_unidirectional_header,
-    stream_types, WEBTRANSPORT_BIDIRECTIONAL_SIGNAL,
 };
-use crate::infrastructure::http3::readers::read_var_int;
+use crate::infrastructure::http3::dispatchers::SessionInboxReader;
+use crate::presentation::connections::WebTransportConnection;
 use crate::presentation::streams::{RecvStream, SendStream};
-use std::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 
 /// セッションを開くときの設定。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,12 +52,18 @@ impl<'a> SessionConfig<'a> {
         self
     }
 
+    /// 同時セッション数の上限を設定する。
+    pub const fn with_max_sessions(mut self, max_sessions: u64) -> Self {
+        self.max_sessions = max_sessions;
+        self
+    }
+
     /// SNI と証明書照合に使うホスト名を返す。
     ///
     /// `:authority` はポートを含みうるので、そこは落とす。
     pub fn to_server_name(&self) -> &'a str {
         match self.authority.rsplit_once(':') {
-            // IPv6 リテラルのコロンと取り違えないよう、閉じ括弧の後ろだけを見る。
+            // IPv6 リテラルのコロンと取り違えないよう、後ろが数字のときだけ落とす。
             Some((host, port)) if port.chars().all(|digit| digit.is_ascii_digit()) => host,
             _ => self.authority,
         }
@@ -70,45 +73,23 @@ impl<'a> SessionConfig<'a> {
 /// 確立した WebTransport セッション。
 #[derive(Debug)]
 pub struct Session {
-    connection: quinn::Connection,
+    connection: WebTransportConnection,
     entity: SessionEntity,
-    capabilities: PeerCapabilities,
     connect_send: quinn::SendStream,
     connect_recv: quinn::RecvStream,
-    /// 解釈しないが閉じてはならないストリーム群。
-    retained: Mutex<RetainedStreams>,
-}
-
-/// 保持だけしておくストリーム。
-#[derive(Debug)]
-struct RetainedStreams {
-    /// 自分の制御ストリーム。読み書きはしないが、落とすとリセットが飛んで
-    /// 相手が `H3_CLOSED_CRITICAL_STREAM` で接続を切る。生かしておくのが仕事。
-    #[allow(dead_code)]
-    control: quinn::SendStream,
-    /// 解釈しない相手の単方向ストリーム。理由は `control` と同じ。
-    incoming: Vec<quinn::RecvStream>,
+    inbox: AsyncMutex<SessionInboxReader>,
 }
 
 impl Session {
     /// 確立済みの部品からセッションを組み立てる。
     pub(crate) fn assemble(
-        connection: quinn::Connection,
+        connection: WebTransportConnection,
         entity: SessionEntity,
-        capabilities: PeerCapabilities,
         connect_send: quinn::SendStream,
         connect_recv: quinn::RecvStream,
-        control: quinn::SendStream,
-        incoming: Vec<quinn::RecvStream>,
+        inbox: SessionInboxReader,
     ) -> Self {
-        Self {
-            connection,
-            entity,
-            capabilities,
-            connect_send,
-            connect_recv,
-            retained: Mutex::new(RetainedStreams { control, incoming }),
-        }
+        Self { connection, entity, connect_send, connect_recv, inbox: AsyncMutex::new(inbox) }
     }
 
     /// セッション ID を返す。CONNECT ストリームのストリーム ID と同じ。
@@ -131,24 +112,21 @@ impl Session {
         self.entity.accepts_datagrams()
     }
 
-    /// 相手の対応状況を返す。
-    pub const fn to_capabilities(&self) -> PeerCapabilities {
-        self.capabilities
+    /// このセッションが乗っている接続を返す。
+    pub const fn peek_connection(&self) -> &WebTransportConnection {
+        &self.connection
     }
 
     /// 相手のアドレスを返す。
     pub fn to_peer_address(&self) -> std::net::SocketAddr {
-        self.connection.remote_address()
+        self.connection.to_peer_address()
     }
 
     // --- データグラム ---
 
     /// 1 通のデータグラムに載せられる最大バイト数を返す。
-    ///
-    /// quinn が報告する上限から、セッション ID の前置分を引く。相手がデータグラムに
-    /// 対応していない場合は [`None`]。
     pub fn measure_datagram_capacity(&self) -> Option<usize> {
-        let limit = self.connection.max_datagram_size()?;
+        let limit = self.connection.peek_quinn().max_datagram_size()?;
         measure_capacity(self.to_id(), limit as u64, 0).ok()
     }
 
@@ -162,25 +140,16 @@ impl Session {
         let mut payload = vec![0u8; data.len() + 8];
         let written = write_datagram_payload(self.to_id(), data, &mut payload)?;
         payload.truncate(written);
-        self.connection.send_datagram(payload.into())?;
+        self.connection.peek_quinn().send_datagram(payload.into())?;
         Ok(())
     }
 
     /// このセッション宛のデータグラムを 1 通受け取る。
     ///
-    /// 同じ接続上の別セッション宛は読み飛ばす (draft-ietf-webtrans-http3 §4.3)。
+    /// 他のセッション宛は接続側で振り分けられるので、ここには来ない。
     pub async fn read_datagram(&self) -> Result<Vec<u8>> {
-        loop {
-            let payload = self.connection.read_datagram().await?;
-            let Ok(datagram) = read_datagram_payload(&payload) else {
-                // クォータストリーム ID が壊れたデータグラムは黙って捨てる。
-                continue;
-            };
-            if datagram.session_id != self.to_id() {
-                continue;
-            }
-            return Ok(datagram.application_data.to_vec());
-        }
+        let mut inbox = self.inbox.lock().await;
+        inbox.datagrams.recv().await.ok_or(Error::Closed)
     }
 
     // --- ストリーム ---
@@ -188,7 +157,7 @@ impl Session {
     /// 双方向ストリームを開く。
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream)> {
         self.verify_ready()?;
-        let (mut send, receive) = self.connection.open_bi().await?;
+        let (mut send, receive) = self.connection.peek_quinn().open_bi().await?;
         self.write_stream_header(&mut send, StreamDirection::Bidirectional).await?;
         Ok((SendStream::new(send), RecvStream::new(receive)))
     }
@@ -196,7 +165,7 @@ impl Session {
     /// 単方向ストリームを開く。
     pub async fn open_uni(&self) -> Result<SendStream> {
         self.verify_ready()?;
-        let mut send = self.connection.open_uni().await?;
+        let mut send = self.connection.peek_quinn().open_uni().await?;
         self.write_stream_header(&mut send, StreamDirection::Unidirectional).await?;
         Ok(SendStream::new(send))
     }
@@ -223,52 +192,17 @@ impl Session {
     }
 
     /// 相手が開いた双方向ストリームを受け取る。
-    ///
-    /// このセッション宛でないストリームは中止して次を待つ。
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream)> {
-        loop {
-            let (send, mut receive) = self.connection.accept_bi().await?;
-            let signal = read_var_int(&mut receive).await?;
-            if signal != WEBTRANSPORT_BIDIRECTIONAL_SIGNAL {
-                // WebTransport 以外の双方向ストリームは扱わない。
-                continue;
-            }
-            if !self.matches_session(&mut receive).await? {
-                continue;
-            }
-            return Ok((SendStream::new(send), RecvStream::new(receive)));
-        }
+        let mut inbox = self.inbox.lock().await;
+        let (send, receive) = inbox.bidirectional.recv().await.ok_or(Error::Closed)?;
+        Ok((SendStream::new(send), RecvStream::new(receive)))
     }
 
     /// 相手が開いた単方向ストリームを受け取る。
-    ///
-    /// HTTP/3 側のストリーム (QPACK など) は解釈せずに保持し、次を待つ。
     pub async fn accept_uni(&self) -> Result<RecvStream> {
-        loop {
-            let mut receive = self.connection.accept_uni().await?;
-            let stream_type = read_var_int(&mut receive).await?;
-            if stream_type != stream_types::WEBTRANSPORT_UNIDIRECTIONAL {
-                self.retain_incoming(receive);
-                continue;
-            }
-            if !self.matches_session(&mut receive).await? {
-                continue;
-            }
-            return Ok(RecvStream::new(receive));
-        }
-    }
-
-    /// 見出しのセッション ID が自分のものかを確かめる。
-    async fn matches_session(&self, receive: &mut quinn::RecvStream) -> Result<bool> {
-        let stream_id = read_var_int(receive).await?;
-        Ok(stream_id == self.to_id().to_stream_id().to_u64())
-    }
-
-    /// 解釈しない受信ストリームを保持する。
-    fn retain_incoming(&self, stream: quinn::RecvStream) {
-        if let Ok(mut retained) = self.retained.lock() {
-            retained.incoming.push(stream);
-        }
+        let mut inbox = self.inbox.lock().await;
+        let receive = inbox.unidirectional.recv().await.ok_or(Error::Closed)?;
+        Ok(RecvStream::new(receive))
     }
 
     /// 通信できる状態かを確かめる。
@@ -284,7 +218,8 @@ impl Session {
     /// セッションを閉じる。
     ///
     /// CLOSE_WEBTRANSPORT_SESSION カプセルを CONNECT ストリームへ書いてから
-    /// FIN を立てる (draft-ietf-webtrans-http3 §5)。QUIC 接続そのものは閉じない。
+    /// FIN を立てる (draft-ietf-webtrans-http3 §5)。QUIC 接続そのものは閉じないので、
+    /// 同じ接続の他のセッションは生き続ける。
     pub async fn close(&mut self, code: u32, reason: &str) -> Result<()> {
         if self.entity.to_state().is_terminal() {
             return Ok(());
@@ -306,9 +241,6 @@ impl Session {
     }
 
     /// 相手がセッションを閉じるまで待ち、終了情報を返す。
-    ///
-    /// CONNECT ストリームを読み切る。カプセルが来ていればその内容を、来ないまま
-    /// ストリームが終端すればコード 0 を返す。
     pub async fn wait_closed(&mut self) -> Result<CloseInfo> {
         let body = self.connect_recv.read_to_end(MAX_CLOSE_CAPSULE_LEN).await?;
         let info = read_close_capsule(&body).unwrap_or_default();
@@ -319,6 +251,13 @@ impl Session {
     /// 終了情報を返す。終了していなければ [`None`]。
     pub const fn to_close_info(&self) -> Option<CloseInfo> {
         self.entity.to_close_info()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // 振り分け表から外さないと、以後このセッション宛が溜まり続ける。
+        crate::presentation::connections::unregister_session(&self.connection, self.entity.to_id());
     }
 }
 
@@ -358,7 +297,6 @@ mod tests {
 
     #[test]
     fn keeps_an_ipv6_literal_intact_when_it_has_no_port() {
-        // 最後のコロンの後ろが数字でなければポートではない。
         assert_eq!(SessionConfig::new("[::1]", "/").to_server_name(), "[::1]");
     }
 
@@ -368,6 +306,7 @@ mod tests {
         assert_eq!(config.origin, None);
         assert_eq!(config.max_sessions, 1);
         assert_eq!(config.with_origin("https://example.com").origin, Some("https://example.com"));
+        assert_eq!(config.with_max_sessions(4).max_sessions, 4);
     }
 
     #[test]

@@ -259,16 +259,19 @@ fn read_status(block: &[u8]) -> u16 {
     }
 }
 
-/// サーバ側で次のセッションを受け入れる。
+/// サーバ側で次の接続を受け、最初のセッションを受け入れる。
 async fn accept_session(server: &WebTransportServer) -> Session {
-    tokio::time::timeout(DEADLINE, server.accept())
+    let connection = tokio::time::timeout(DEADLINE, server.accept())
         .await
-        .expect("a request arrives within the deadline")
+        .expect("a connection arrives within the deadline")
         .expect("the endpoint is still open")
-        .expect("http/3 setup succeeds")
-        .accept()
-        .await
-        .expect("can accept")
+        .expect("http/3 setup succeeds");
+    tokio::time::timeout(DEADLINE, async move {
+        connection.accept_session().await.expect("valid request").accept().await
+    })
+    .await
+    .expect("a request arrives within the deadline")
+    .expect("can accept")
 }
 
 #[tokio::test]
@@ -298,11 +301,15 @@ async fn recovers_the_exact_authority_and_path_from_huffman() {
         perform_browser_handshake(connection, &authority, "/a/deep/path").await
     };
     let inspecting = async {
-        let incoming = tokio::time::timeout(DEADLINE, fixture.server.accept())
+        let connection = tokio::time::timeout(DEADLINE, fixture.server.accept())
             .await
-            .expect("a request arrives within the deadline")
+            .expect("a connection arrives within the deadline")
             .expect("the endpoint is still open")
             .expect("http/3 setup succeeds");
+        let incoming = tokio::time::timeout(DEADLINE, connection.accept_session())
+            .await
+            .expect("a request arrives within the deadline")
+            .expect("valid extended CONNECT");
         let request = incoming.peek_request().clone();
         let session = incoming.accept().await.expect("can accept");
         (request, session)

@@ -108,6 +108,8 @@ pub enum Error {
     Application(u32),
     /// 相手が WebTransport に必要な SETTINGS を出さなかった。
     WebTransportUnsupported,
+    /// 相手が通知したセッション数の上限に達している。
+    WouldExceedSessionLimit,
     /// すでに閉じられたオブジェクトへの操作。
     Closed,
     /// TLS 設定の組み立てに失敗した。
@@ -240,6 +242,9 @@ impl fmt::Display for Error {
             Self::Application(code) => write!(formatter, "application error {code:#x}"),
             Self::WebTransportUnsupported => {
                 formatter.write_str("peer did not advertise webtransport support")
+            }
+            Self::WouldExceedSessionLimit => {
+                formatter.write_str("peer's session limit is already reached")
             }
             Self::Closed => formatter.write_str("object is closed"),
             Self::Tls(error) => write!(formatter, "tls configuration error: {error}"),

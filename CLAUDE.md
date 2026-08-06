@@ -41,7 +41,7 @@
 | `domain/` | プロトコルの意味・状態遷移・計算 | `core`, `alloc` 相当のみ |
 | `application/ports/` | 外界に要求する能力の trait 宣言 | `domain` |
 | `application/use_cases/` | ドメインを組み合わせたユースケース | `domain`, `ports`, `infrastructure::codecs`, `infrastructure::crypto` |
-| `infrastructure/` | ポートの実装、ワイヤフォーマット、暗号 | `domain`, `std` |
+| `infrastructure/` | ポートの実装、ワイヤフォーマット、暗号、TLS | `domain`, `std` |
 | `presentation/` | 公開 API | すべて |
 
 ## テストの書き方
@@ -61,16 +61,18 @@
 - QUIC パケット保護の送受信全経路
 - ドメインの状態機械とフロー制御・輻輳制御
 - WebTransport のセッション・データグラム・ストリーム多重化
+- TLS 1.3 クライアントハンドシェイク (鍵スケジュール・メッセージ・状態機械)
 
 未完了 (優先度順):
-1. **TLS 1.3 ハンドシェイク** — 境界は `application/ports/handshakes.rs` の
-   `CryptoHandshake` trait。必要な暗号プリミティブは揃っている。残るのは
-   ハンドシェイクメッセージの符号化・復号、トランスクリプトハッシュ、鍵スケジュール、
-   X.509 の DER パースと署名検証 (ECDSA P-256 / RSA-PSS / Ed25519)。
-2. **QPACK のハフマン復号** — RFC 7541 Appendix B の符号表が要る。
+1. **証明書と署名の検証** — `infrastructure/tls/verifiers.rs` の `ServerVerifier`
+   を実装する。必要なのは X.509 の DER パース、名前照合、有効期限確認、チェーン構築と、
+   ECDSA P-256 / RSA-PSS / Ed25519 の署名検証。**これがないと中間者攻撃を検出できない。**
+   署名検証には P-256 の体演算と点演算、RSA には多倍長のべき剰余が要る。
+2. **サーバ側ハンドシェイク** — 署名生成が前提なので 1 の後。
+3. **QPACK のハフマン復号** — RFC 7541 Appendix B の符号表が要る。
    現状は `CodecError::UnsupportedHuffman` を返す。
-3. **ストリームの再組み立てバッファ** — 順序が入れ替わった STREAM フレームの結合。
-4. 0-RTT、経路移行、ステートレスリセット。
+4. **ストリームの再組み立てバッファ** — 順序が入れ替わった STREAM フレームの結合。
+5. HelloRetryRequest、0-RTT、経路移行、ステートレスリセット。
 
 ## よく使うコマンド
 

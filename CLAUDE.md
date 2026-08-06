@@ -71,15 +71,30 @@ QUIC のパケットやフレーム、TLS の鍵スケジュール、証明書�
 - HTTP/3 フレーム、QPACK (静的テーブル)、Capsule のコーデック
 - quinn 上の HTTP/3 駆動 (制御ストリーム、SETTINGS 交渉、拡張 CONNECT)
 - WebTransport セッション、データグラム、双方向・単方向ストリーム、終了カプセル
-- 本物の quinn サーバに対する結合テスト
+- クライアントとサーバの両方
+- 手書き quinn サーバとの結合テスト、および自前クライアント × 自前サーバの結合テスト
 
 未完了 (優先度順):
-1. **サーバ側** — `quinn::Endpoint::server` の上に同じ層を積む。
-2. **QPACK のハフマン復号** — RFC 7541 Appendix B の符号表が要る。
-   現状は `CodecError::UnsupportedHuffman` を返す。
-3. **1 接続で複数セッション** — `SessionRegistry` はドメイン層にあるが未配線。
-4. **保持ストリームの解放** — `Session::accept_uni` が WebTransport 以外の
+1. **QPACK のハフマン復号** — これがないとブラウザから接続できない。ブラウザは
+   `:authority` や `:path` をハフマン符号化して送るため、サーバがリクエストを
+   読めない。RFC 7541 Appendix B の符号表が要る。転記ミスが起きやすいので、
+   同 Appendix C のテストベクタ (`www.example.com` → `f1e3 c2e5 f23a 6ba0 ab90 f4ff`)
+   で必ず突き合わせる。
+2. **1 接続で複数セッション** — `SessionRegistry` はドメイン層にあるが未配線。
+3. **解釈しないストリームの解放** — `Session::accept_uni` が WebTransport 以外の
    単方向ストリームを溜め続ける。
+4. **GOAWAY** — 相手の制御ストリームを SETTINGS 以降読んでいない。
+
+## quinn を使うときの落とし穴
+
+- **`quinn::Connection` は最後のハンドルが落ちた時点で接続を閉じる。** セッションや
+  リクエストを表す型が接続を所有している場合、それを捨てると相手から見て通信障害に
+  なる。`IncomingSession::reject` が接続を戻り値で返すのはこのため。
+- **既定値をそのまま使わない。** アイドルタイムアウト 30 秒・生存確認なし・
+  相手が開けるストリーム 0 本。WebTransport にはどれも合わない。
+  `build_transport_config` で上書きしている。
+- **応答を書いてすぐ接続を閉じない。** 書き込みが飛ぶ前に CONNECTION_CLOSE が
+  届くことがある。閉じる前に相手が読み終えるのを待つ。
 
 ## よく使うコマンド
 

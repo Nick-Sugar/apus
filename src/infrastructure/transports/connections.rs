@@ -11,6 +11,8 @@
 //! 都合で ring と aws-lc-rs の両方が入ったときに実行時まで問題が出ない。
 
 use crate::domain::errors::{Error, Result};
+use core::time::Duration;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -20,10 +22,18 @@ pub const ALPN_H3: &[u8] = b"h3";
 /// 相手が同時に開ける単方向ストリームの既定数。
 ///
 /// HTTP/3 の制御・QPACK で 3 本使い、残りが WebTransport のストリームに回る。
-const DEFAULT_MAX_UNI_STREAMS: u32 = 64;
+pub const DEFAULT_MAX_UNI_STREAMS: u32 = 64;
 
 /// 相手が同時に開ける双方向ストリームの既定数。
-const DEFAULT_MAX_BIDI_STREAMS: u32 = 64;
+pub const DEFAULT_MAX_BIDI_STREAMS: u32 = 64;
+
+/// 無通信で接続を切るまでの時間。
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 生存確認を送る間隔。
+///
+/// アイドルタイムアウトの 1/3 に置く。1 回の PING が落ちても次で間に合う。
+pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// 既定の信頼点として Mozilla のルート証明書を読み込む。
 ///
@@ -46,12 +56,21 @@ pub fn build_tls_config(roots: rustls::RootCertStore) -> Result<rustls::ClientCo
 
 /// WebTransport 向けの既定のトランスポート設定を組み立てる。
 ///
-/// 相手がストリームを開けるようにしておく。既定のままだと相手側の上限が 0 本で、
-/// サーバから WebTransport ストリームを開けない。
+/// quinn の既定から 2 点変える。
+///
+/// - **相手がストリームを開けるようにする。** 既定は 0 本で、相手から
+///   WebTransport ストリームを開けない。
+/// - **生存確認を有効にする。** quinn の既定はアイドルタイムアウト 30 秒・
+///   生存確認なし。WebTransport のセッションは無通信のまま長く張るのが普通なので、
+///   そのままだと 30 秒で切れる。
 pub fn build_transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_uni_streams(DEFAULT_MAX_UNI_STREAMS.into());
     transport.max_concurrent_bidi_streams(DEFAULT_MAX_BIDI_STREAMS.into());
+    transport.max_idle_timeout(Some(
+        DEFAULT_IDLE_TIMEOUT.try_into().expect("30 seconds is in range"),
+    ));
+    transport.keep_alive_interval(Some(DEFAULT_KEEP_ALIVE));
     transport
 }
 
@@ -70,6 +89,101 @@ pub fn build_client_config_with_transport(
     let mut config = quinn::ClientConfig::new(Arc::new(quic));
     config.transport_config(Arc::new(transport));
     Ok(config)
+}
+
+/// サーバ用の rustls 設定を組み立てる。
+///
+/// `certificate_chain` は葉証明書を先頭に、中間 CA を続ける。ルートは含めない。
+pub fn build_server_tls_config(
+    certificate_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+) -> Result<rustls::ServerConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(certificate_chain, private_key)?;
+    config.alpn_protocols = vec![ALPN_H3.to_vec()];
+    Ok(config)
+}
+
+/// rustls 設定を quinn のサーバ設定へ変換する。
+pub fn build_server_config(tls: rustls::ServerConfig) -> Result<quinn::ServerConfig> {
+    build_server_config_with_transport(tls, build_transport_config())
+}
+
+/// トランスポート設定を指定して quinn のサーバ設定を組み立てる。
+pub fn build_server_config_with_transport(
+    tls: rustls::ServerConfig,
+    transport: quinn::TransportConfig,
+) -> Result<quinn::ServerConfig> {
+    let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+        .map_err(|_| Error::NoInitialCipherSuite)?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+/// 接続を待ち受けるサーバ側エンドポイント。
+#[derive(Debug, Clone)]
+pub struct ServerTransport {
+    endpoint: quinn::Endpoint,
+}
+
+impl ServerTransport {
+    /// 証明書と鍵を与えて待ち受けを開始する。
+    ///
+    /// tokio ランタイムの中から呼ぶこと。
+    pub fn bind(
+        address: SocketAddr,
+        certificate_chain: Vec<CertificateDer<'static>>,
+        private_key: PrivateKeyDer<'static>,
+    ) -> Result<Self> {
+        let tls = build_server_tls_config(certificate_chain, private_key)?;
+        Self::bind_with_tls(address, tls)
+    }
+
+    /// 組み立て済みの rustls 設定で待ち受けを開始する。
+    ///
+    /// ALPN は上書きしない。`h3` を自分で入れること。
+    pub fn bind_with_tls(address: SocketAddr, tls: rustls::ServerConfig) -> Result<Self> {
+        Self::bind_with_tls_and_transport(address, tls, build_transport_config())
+    }
+
+    /// TLS とトランスポートの両方を指定して待ち受けを開始する。
+    pub fn bind_with_tls_and_transport(
+        address: SocketAddr,
+        tls: rustls::ServerConfig,
+        transport: quinn::TransportConfig,
+    ) -> Result<Self> {
+        let config = build_server_config_with_transport(tls, transport)?;
+        Ok(Self { endpoint: quinn::Endpoint::server(config, address)? })
+    }
+
+    /// 次の接続を待つ。エンドポイントが閉じられていれば [`None`]。
+    ///
+    /// 返るのは握手前の [`quinn::Incoming`]。`await` すると握手が完了する。
+    pub async fn accept(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// 待ち受けているアドレスを返す。
+    pub fn read_local_address(&self) -> Result<SocketAddr> {
+        Ok(self.endpoint.local_addr()?)
+    }
+
+    /// 内側の quinn エンドポイントを借用する。
+    pub const fn peek_endpoint(&self) -> &quinn::Endpoint {
+        &self.endpoint
+    }
+
+    /// 待ち受けを閉じ、既存の接続が終わるまで待つ。
+    ///
+    /// `close` の後は [`ServerTransport::accept`] が [`None`] を返す。
+    pub async fn shutdown(&self) {
+        self.endpoint.close(0u32.into(), b"shutting down");
+        self.endpoint.wait_idle().await;
+    }
 }
 
 /// 接続を張るためのクライアント側エンドポイント。

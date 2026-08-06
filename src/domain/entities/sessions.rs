@@ -151,6 +151,25 @@ impl Session {
         Ok(())
     }
 
+    /// サーバ側で拡張 CONNECT を受け入れたことを記録する。
+    ///
+    /// クライアント側の [`Session::record_connect_response`] と対になる。応答を
+    /// 「読む」のではなく「送った」側なので、状態コードは持たない。
+    pub fn record_connect_accepted(&mut self, peer_accepts_datagrams: bool) -> Result<()> {
+        if self.state != SessionState::Connecting {
+            return Err(Error::Http3(Http3ErrorCode::FrameUnexpected));
+        }
+        self.accepts_datagrams = peer_accepts_datagrams;
+        self.state = SessionState::Established;
+        Ok(())
+    }
+
+    /// サーバ側で拡張 CONNECT を拒否したことを記録する。
+    pub fn record_connect_rejected(&mut self, status: u16) {
+        self.state = SessionState::Failed;
+        self.close_info = Some(CloseInfo::new(u32::from(status), "connect rejected"));
+    }
+
     /// このセッションに従属するストリームを登録する。
     pub fn attach_stream(&mut self, id: StreamId) -> Result<()> {
         if !self.state.allows_traffic() {
@@ -233,6 +252,32 @@ mod tests {
         let result = session.record_connect_response(404, false);
         assert!(matches!(result, Err(Error::Http3(Http3ErrorCode::ConnectError))));
         assert_eq!(session.to_state(), SessionState::Failed);
+    }
+
+    #[test]
+    fn establishes_from_the_server_side_without_a_status() {
+        let mut session = begin_session();
+        session.record_connect_accepted(true).expect("still connecting");
+        assert_eq!(session.to_state(), SessionState::Established);
+        assert!(session.accepts_datagrams());
+    }
+
+    #[test]
+    fn refuses_a_second_acceptance() {
+        let mut session = begin_session();
+        session.record_connect_accepted(false).expect("still connecting");
+        assert!(matches!(
+            session.record_connect_accepted(false),
+            Err(Error::Http3(Http3ErrorCode::FrameUnexpected))
+        ));
+    }
+
+    #[test]
+    fn records_a_rejection_from_the_server_side() {
+        let mut session = begin_session();
+        session.record_connect_rejected(404);
+        assert_eq!(session.to_state(), SessionState::Failed);
+        assert_eq!(session.to_close_info().expect("failed").code, 404);
     }
 
     #[test]

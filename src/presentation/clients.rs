@@ -44,6 +44,19 @@ impl WebTransportClient {
         Ok(Self { transport: ClientTransport::with_tls(tls)? })
     }
 
+    /// TLS とトランスポートの両方を指定してクライアントを開く。
+    ///
+    /// アイドルタイムアウトや生存確認の間隔を変えたい場合に使う。既定値は
+    /// [`build_transport_config`] を参照。
+    ///
+    /// [`build_transport_config`]: crate::infrastructure::transports::build_transport_config
+    pub fn with_tls_and_transport(
+        tls: rustls::ClientConfig,
+        transport: quinn::TransportConfig,
+    ) -> Result<Self> {
+        Ok(Self { transport: ClientTransport::with_tls_and_transport(tls, transport)? })
+    }
+
     /// 束縛しているローカルアドレスを返す。
     pub fn read_local_address(&self) -> Result<SocketAddr> {
         self.transport.read_local_address()

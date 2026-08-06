@@ -314,6 +314,79 @@ pub fn verify_signature(public_key: &[u8], message: &[u8], signature: &[u8]) -> 
     Ok(())
 }
 
+/// テスト専用の公開鍵導出。
+///
+/// 署名検証のテストで、実際に署名された証明書を組み立てるために必要。
+#[cfg(test)]
+pub(crate) fn compute_public_key_for_tests(private_key: &Uint256) -> Vec<u8> {
+    use crate::infrastructure::crypto::modular_arithmetics::write_big_endian;
+
+    let point = multiply_point(private_key, &base_point());
+    let z_inverse = FIELD.invert(&point.z);
+    let z_inverse_squared = FIELD.multiply(&z_inverse, &z_inverse);
+    let x = FIELD.from_montgomery(&FIELD.multiply(&point.x, &z_inverse_squared));
+    let y = FIELD.from_montgomery(
+        &FIELD.multiply(&point.y, &FIELD.multiply(&z_inverse_squared, &z_inverse)),
+    );
+
+    let mut encoded = vec![0x04];
+    encoded.extend(write_big_endian(&x));
+    encoded.extend(write_big_endian(&y));
+    encoded
+}
+
+/// テスト専用の ECDSA 署名生成。
+///
+/// ノンスを引数で受け取るため **本番には使えない**。ノンスが漏れる、あるいは 2 度
+/// 使われると秘密鍵が復元できる。ここでの用途は、使い捨ての鍵で試験用証明書に
+/// 署名することだけ。
+#[cfg(test)]
+pub(crate) fn sign_for_tests(
+    private_key: &Uint256,
+    message: &[u8],
+    nonce: &Uint256,
+) -> Vec<u8> {
+    use crate::infrastructure::crypto::modular_arithmetics::write_big_endian;
+
+    let point = multiply_point(nonce, &base_point());
+    let mut r = point.to_affine_x().expect("nonce is not the group order");
+    if !is_less_than(&r, ORDER.peek_value()) {
+        subtract_in_place(&mut r, ORDER.peek_value());
+    }
+
+    let digest = reduce_digest(&compute_sha256(message));
+    let nonce_inverse = ORDER.invert(&ORDER.to_montgomery(nonce));
+    let product = ORDER.multiply(&ORDER.to_montgomery(&r), &ORDER.to_montgomery(private_key));
+    let sum = ORDER.add(&ORDER.to_montgomery(&digest), &product);
+    let s = ORDER.from_montgomery(&ORDER.multiply(&sum, &nonce_inverse));
+
+    encode_signature_for_tests(&write_big_endian(&r), &write_big_endian(&s))
+}
+
+/// テスト専用。`(r, s)` を DER の `SEQUENCE { INTEGER, INTEGER }` にする。
+#[cfg(test)]
+fn encode_signature_for_tests(r: &[u8], s: &[u8]) -> Vec<u8> {
+    fn integer(value: &[u8]) -> Vec<u8> {
+        let trimmed = value.iter().position(|byte| *byte != 0).map_or(&value[..0], |start| &value[start..]);
+        let mut contents = Vec::new();
+        if trimmed.is_empty() {
+            contents.push(0x00);
+        } else {
+            if trimmed[0] & 0x80 != 0 {
+                contents.push(0x00);
+            }
+            contents.extend(trimmed);
+        }
+        let mut encoded = vec![TAG_INTEGER, contents.len() as u8];
+        encoded.extend(contents);
+        encoded
+    }
+    let body = [integer(r), integer(s)].concat();
+    let mut encoded = vec![TAG_SEQUENCE, body.len() as u8];
+    encoded.extend(body);
+    encoded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +589,19 @@ mod tests {
         let order_bytes = encode_hex(&write_big_endian(ORDER.peek_value()));
         let too_large = build_signature(&order_bytes, "01");
         assert!(verify_signature(&public_key, b"sample", &too_large).is_err());
+    }
+
+    #[test]
+    fn verifies_a_signature_it_produced_itself() {
+        // 署名生成は検証とは別経路 (スカラー倍と逆元) を通るため、往復が通れば
+        // 両方が同じ群演算を共有していることの確認になる。
+        let private_key = [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210, 7, 11];
+        let nonce = [0x2222_3333_4444_5555u64, 0x6666_7777_8888_9999, 3, 5];
+        let public_key = compute_public_key_for_tests(&private_key);
+        let signature = sign_for_tests(&private_key, b"chain payload", &nonce);
+
+        assert_eq!(verify_signature(&public_key, b"chain payload", &signature), Ok(()));
+        assert!(verify_signature(&public_key, b"chain payloae", &signature).is_err());
     }
 
     #[test]

@@ -13,8 +13,10 @@
 //! [`crate::infrastructure::tls::verifiers::ServerVerifier`] を自前実装すれば
 //! 追加できる。
 
+pub mod chains;
 pub mod ders;
 pub mod names;
 pub mod x509s;
 
+pub use chains::{TrustAnchors, WebPkiVerifier};
 pub use x509s::Certificate;

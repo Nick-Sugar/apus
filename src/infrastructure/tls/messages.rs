@@ -167,13 +167,13 @@ fn write_client_extensions(
     extensions::write_server_name(fields.server_name, writer)?;
     extensions::write_supported_versions(writer)?;
     extensions::write_supported_groups(writer)?;
+    // 検証できるものだけを提示する。相手はこの中から選ぶので、提示していない
+    // アルゴリズムで署名されて検証できない、という事態を起こさない。
+    // SHA-384 / SHA-512 と Ed25519 は未実装のため外してある。
     extensions::write_signature_algorithms(
         &[
             signature_schemes::ECDSA_SECP256R1_SHA256,
-            signature_schemes::ED25519,
             signature_schemes::RSA_PSS_RSAE_SHA256,
-            signature_schemes::RSA_PSS_RSAE_SHA384,
-            signature_schemes::RSA_PSS_RSAE_SHA512,
         ],
         writer,
     )?;

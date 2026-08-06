@@ -30,6 +30,15 @@ pub async fn read_var_int(stream: &mut quinn::RecvStream) -> Result<u64> {
 /// ペイロードは [`MAX_FRAME_LEN`] を超えたら拒否する。
 pub async fn read_frame(stream: &mut quinn::RecvStream) -> Result<(u64, Vec<u8>)> {
     let frame_type = read_var_int(stream).await?;
+    Ok((frame_type, read_frame_body(stream).await?))
+}
+
+/// 型を読み終えたフレームの、長さとペイロードだけを読む。
+///
+/// 双方向ストリームの振り分けでは、WebTransport の信号値かどうかを見るために
+/// 先頭の可変長整数を必ず 1 つ消費する。WebTransport でなければそれはフレーム型
+/// だったので、続きをここから読む。
+pub async fn read_frame_body(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
     let length = read_var_int(stream).await?;
     let length = usize::try_from(length).map_err(|_| Error::Codec(CodecError::MalformedField))?;
     if length > MAX_FRAME_LEN {
@@ -37,7 +46,7 @@ pub async fn read_frame(stream: &mut quinn::RecvStream) -> Result<(u64, Vec<u8>)
     }
     let mut payload = vec![0u8; length];
     stream.read_exact(&mut payload).await?;
-    Ok((frame_type, payload))
+    Ok(payload)
 }
 
 #[cfg(test)]

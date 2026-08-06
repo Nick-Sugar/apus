@@ -67,16 +67,24 @@
 //! let address = "0.0.0.0:4433".parse().expect("valid address");
 //! let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
 //!
-//! while let Some(incoming) = server.accept().await {
-//!     let incoming = incoming?;
-//!     // 受け入れる前に `:path` や `origin` を見て判断できる。
-//!     if incoming.peek_request().path != "/echo" {
-//!         incoming.reject_and_close(404).await?;
-//!         continue;
-//!     }
-//!     let session = incoming.accept().await?;
-//!     let payload = session.read_datagram().await?;
-//!     session.send_datagram(&payload)?;
+//! while let Some(connection) = server.accept().await {
+//!     let connection = connection?;
+//!     // 1 本の接続に複数のセッションが載る。
+//!     tokio::spawn(async move {
+//!         while let Ok(incoming) = connection.accept_session().await {
+//!             // 受け入れる前に `:path` や `origin` を見て判断できる。
+//!             if incoming.peek_request().path != "/echo" {
+//!                 let _ = incoming.reject(404).await;
+//!                 continue;
+//!             }
+//!             let Ok(session) = incoming.accept().await else { continue };
+//!             tokio::spawn(async move {
+//!                 while let Ok(payload) = session.read_datagram().await {
+//!                     let _ = session.send_datagram(&payload);
+//!                 }
+//!             });
+//!         }
+//!     });
 //! }
 //! # Ok(())
 //! # }
@@ -94,5 +102,5 @@ pub mod presentation;
 pub use domain::errors::{Error, Result};
 pub use presentation::{
     IncomingSession, RecvStream, SendStream, Session, SessionConfig, WebTransportClient,
-    WebTransportServer,
+    WebTransportConnection, WebTransportServer,
 };

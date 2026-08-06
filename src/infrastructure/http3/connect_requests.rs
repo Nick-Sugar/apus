@@ -13,7 +13,7 @@ use crate::infrastructure::codecs::qpack::{
     FieldIterator, encode_indexed_field, encode_named_field, encode_section_prefix, find_status,
     static_indexes,
 };
-use crate::infrastructure::http3::readers::read_frame;
+use crate::infrastructure::http3::readers::{read_frame, read_frame_body};
 
 /// 拡張 CONNECT リクエストを組み立てる作業バッファの大きさ。
 const REQUEST_BUFFER_LEN: usize = 1024;
@@ -69,14 +69,12 @@ pub struct ConnectRequest {
     pub origin: Option<String>,
 }
 
-/// クライアントが開いた双方向ストリームから拡張 CONNECT を読む。
-pub async fn read_connect_request(
-    receive: &mut quinn::RecvStream,
-) -> Result<ConnectRequest> {
-    let (frame_type, payload) = read_frame(receive).await?;
-    if frame_type != frame_types::HEADERS {
-        return Err(Error::Http3(Http3ErrorCode::FrameUnexpected));
-    }
+/// 拡張 CONNECT を読む。
+///
+/// HEADERS のフレーム型は、ストリームを振り分けた時点で読み終えている
+/// ([`crate::infrastructure::http3::dispatchers`])。ここは長さとペイロードから始める。
+pub async fn read_connect_request(receive: &mut quinn::RecvStream) -> Result<ConnectRequest> {
+    let payload = read_frame_body(receive).await?;
     parse_connect_request(&payload)
 }
 

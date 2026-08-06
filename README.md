@@ -78,20 +78,23 @@ async fn main() -> rustport::Result<()> {
     let address = "0.0.0.0:4433".parse().expect("valid address");
     let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
 
-    while let Some(incoming) = server.accept().await {
-        let incoming = incoming?;
-
-        // 受け入れる前に `:path` や `origin` を見て判断できる。
-        // 誰を通すかはライブラリが決めることではない。
-        if incoming.peek_request().path != "/echo" {
-            incoming.reject_and_close(404).await?;
-            continue;
-        }
-
-        let session = incoming.accept().await?;
+    while let Some(connection) = server.accept().await {
+        let connection = connection?;
         tokio::spawn(async move {
-            while let Ok(payload) = session.read_datagram().await {
-                let _ = session.send_datagram(&payload);
+            // 1 本の接続に複数のセッションが載る。
+            while let Ok(incoming) = connection.accept_session().await {
+                // 受け入れる前に `:path` や `origin` を見て判断できる。
+                // 誰を通すかはライブラリが決めることではない。
+                if incoming.peek_request().path != "/echo" {
+                    let _ = incoming.reject(404).await;
+                    continue;
+                }
+                let Ok(session) = incoming.accept().await else { continue };
+                tokio::spawn(async move {
+                    while let Ok(payload) = session.read_datagram().await {
+                        let _ = session.send_datagram(&payload);
+                    }
+                });
             }
         });
     }
@@ -102,10 +105,27 @@ async fn main() -> rustport::Result<()> {
 `IncomingSession` は `accept` か `reject` のどちらかを必ず呼ぶこと。どちらも
 呼ばずに捨てると、クライアントは応答を待ったままアイドルタイムアウトを迎える。
 
-`reject` は QUIC 接続を戻り値として返す。quinn は最後の `Connection` ハンドルが
-落ちた時点で接続を閉じるので、これを捨てるとクライアントが応答を読む前に切れ、
-拒否ではなく通信障害として見える。接続ごと終わらせてよければ `reject_and_close`
-を使う。
+### 1 接続に複数セッション
+
+同じ QUIC 接続の上に何本でもセッションを載せられる。TLS ハンドシェイクも輻輳
+ウィンドウも共有できるので、セッションごとに接続を張り直すより有利。
+
+```rust
+let connection = client.connect_shared(address, &config).await?;
+let chat = connection.open_session("/chat", None).await?;
+let telemetry = connection.open_session("/telemetry", None).await?;
+```
+
+受信は接続側でまとめて引き受け、宛先セッションへ配る。各セッションが直接 quinn を
+読むと、他のセッション宛を取りこぼすため。
+
+### 型の層
+
+| 型 | 単位 | 役割 |
+|----|------|------|
+| `WebTransportClient` / `WebTransportServer` | プロセス | UDP ソケットと TLS 設定 |
+| `WebTransportConnection` | QUIC 接続 | HTTP/3 の初期化と受信の振り分け |
+| `Session` | WebTransport セッション | ストリームとデータグラム |
 
 名前解決は呼び出し側が行う。`address` は接続先の IP とポート、`SessionConfig` の
 `authority` は SNI と証明書照合に使うホスト名。分けてあるのは、どの A レコードへ
@@ -147,10 +167,10 @@ src/
 ├── application/
 │   └── use_cases/         SETTINGS 交渉、拡張 CONNECT、データグラムの封入
 ├── infrastructure/
-│   ├── codecs/            HTTP/3 フレーム、QPACK、Capsule (すべてゼロコピー)
-│   ├── http3/             quinn のストリーム上で HTTP/3 を駆動する
+│   ├── codecs/            HTTP/3 フレーム、QPACK、ハフマン、Capsule (ゼロコピー)
+│   ├── http3/             HTTP/3 の駆動と、接続ごとの受信の振り分け
 │   └── transports/        rustls 設定と QUIC 接続の確立
-└── presentation/          WebTransportClient, Session, SendStream, RecvStream
+└── presentation/          Client / Server, Connection, Session, Stream
 ```
 
 依存の向きは常に `domain` へ向かう。`domain` は quinn も rustls も知らないため、
@@ -180,18 +200,21 @@ src/
 QPACK のハフマン符号にも対応済み。ブラウザが送る形 (値も名前もハフマン、GREASE
 混じり) の拡張 CONNECT をサーバが読めることを結合テストで確認している。
 
-### まだ動かないもの
+複数セッションの多重化、GOAWAY、解釈しないストリームの破棄にも対応済み。
 
-- **QPACK の動的テーブル。** `QPACK_MAX_TABLE_CAPACITY` を通知しないので既定の 0 に
-  なり、相手も使えない (RFC 9204 §3.2.2)。ヘッダは静的テーブル参照とハフマンだけで
-  圧縮される。
-- **複数セッションの多重化。** 1 接続 1 セッション。ドメイン層に
-  `SessionRegistry` はあるが、presentation 層がまだ使っていない。
-- **解釈しないストリームの解放。** `Session::accept_uni` は WebTransport 以外の
-  単方向ストリームを保持し続ける。落とすと `STOP_SENDING` が飛んで相手が接続を
-  切るための措置だが、解放もされない。
-- **GOAWAY。** 相手の制御ストリームは SETTINGS を読んだ後は読まない。サーバが
-  GOAWAY を送っても気づかない。
+### 意図的に実装していないもの
+
+**QPACK の動的テーブル。** `QPACK_MAX_TABLE_CAPACITY: 0` と
+`QPACK_BLOCKED_STREAMS: 0` を明示的に通知するので、相手も使えない
+(RFC 9204 §3.2.2)。これは仕様準拠の構成であり、相互運用の制限ではない。
+
+動かさない理由は費用対効果。動的テーブルの価値は、同じヘッダが多数のリクエストで
+繰り返されるときにそれを償却することにある。WebTransport では拡張 CONNECT の
+ヘッダはセッションにつき 1 回しか送らないので、償却する相手がいない。一方で実装は
+Required Insert Count と Base の符号化、ブロックされたストリームの扱いを含み、
+誤るとヘッダが黙って壊れる。得るものと釣り合わない。
+
+ヘッダは静的テーブル参照とハフマンで十分に縮む。
 
 ### 既定のタイムアウト
 
@@ -208,7 +231,7 @@ quinn の既定はアイドルタイムアウト 30 秒・生存確認なしで�
 cargo test
 ```
 
-175 テスト (単体 151 + 結合 22 + doc 2)。結合テストは 3 系統ある。
+189 テスト (単体 158 + 結合 28 + doc 3)。結合テストは 3 系統ある。
 
 **[tests/web_transport_sessions.rs](tests/web_transport_sessions.rs)** — クライアントを
 **手書きの quinn サーバ**と突き合わせる。HTTP/3 のフレーム組み立てをクライアントと
@@ -217,6 +240,8 @@ cargo test
 - SETTINGS に WebTransport を出さないサーバ
 - 拡張 CONNECT を 404 で拒否するサーバ
 - 信頼していない証明書を出すサーバ
+- GOAWAY を送るサーバ (以後セッションを開かないこと)
+- 知らない型の単方向ストリームを開くサーバ (`STOP_SENDING` で手放すこと)
 
 **[tests/client_server_sessions.rs](tests/client_server_sessions.rs)** — 本クレートの
 サーバと本クレートのクライアントを突き合わせる。片方だけでは見えない対称性を見る。
@@ -224,6 +249,9 @@ cargo test
 - サーバが開いたストリームをクライアントが受け取れるか (逆も)
 - 拒否がクライアント側で `ConnectError` として見えるか
 - 生存確認が実際に接続を保つか (アイドル 1 秒設定で 2.5 秒放置)
+- 1 接続に 3 本のセッションを載せ、それぞれ独立に動くか
+- あるセッション宛のデータグラムとストリームが別のセッションに漏れないか
+- 相手が通知したセッション数の上限を超えないか
 
 **[tests/browser_shaped_requests.rs](tests/browser_shaped_requests.rs)** — **手書きの
 ブラウザ相当クライアント**を本クレートのサーバにぶつける。自前クライアントが選ばない

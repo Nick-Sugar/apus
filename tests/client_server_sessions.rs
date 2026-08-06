@@ -11,7 +11,8 @@ use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustport::infrastructure::transports::{build_server_tls_config, build_tls_config};
 use rustport::{
-    Error, IncomingSession, Session, SessionConfig, WebTransportClient, WebTransportServer,
+    Error, IncomingSession, Session, SessionConfig, WebTransportClient, WebTransportConnection,
+    WebTransportServer,
 };
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -99,13 +100,22 @@ impl Pair {
             .expect("connect finishes within the deadline")
     }
 
-    /// サーバ側で次の CONNECT を受け取る。
-    async fn accept_request(&self) -> IncomingSession {
+    /// サーバ側で次の接続を受け、HTTP/3 の初期化まで進める。
+    async fn accept_connection(&self) -> WebTransportConnection {
         tokio::time::timeout(DEADLINE, self.server.accept())
             .await
-            .expect("a request arrives within the deadline")
+            .expect("a connection arrives within the deadline")
             .expect("the endpoint is still open")
             .expect("http/3 setup succeeds")
+    }
+
+    /// サーバ側で次の CONNECT を受け取る。
+    async fn accept_request(&self) -> IncomingSession {
+        let connection = self.accept_connection().await;
+        tokio::time::timeout(DEADLINE, async move { connection.accept_session().await })
+            .await
+            .expect("a request arrives within the deadline")
+            .expect("the request is a valid extended CONNECT")
     }
 }
 
@@ -294,10 +304,10 @@ async fn lets_the_server_inspect_the_path_before_deciding() {
         let incoming = pair.accept_request().await;
         // `/echo` 以外なら拒否する、という方針を呼び出し側が決められる。
         if incoming.peek_request().path == "/echo" {
-            Ok(incoming.accept().await.expect("can accept"))
-        } else {
-            Err(incoming.reject(404).await.expect("can reject"))
+            return Some(incoming.accept().await.expect("can accept"));
         }
+        incoming.reject(404).await.expect("can reject");
+        None
     };
     let connecting = pair.open_session();
     let (decision, session) = tokio::join!(accepting, connecting);
@@ -322,6 +332,231 @@ async fn keeps_an_idle_session_alive_past_the_idle_timeout() {
         .expect("arrives within the deadline")
         .expect("valid datagram");
     assert_eq!(received, b"still here");
+}
+
+#[tokio::test]
+async fn carries_several_sessions_on_one_connection() {
+    let pair = Pair::start();
+    let authority = format!("localhost:{}", pair.address.port());
+    let config = SessionConfig::new(&authority, "/first").with_max_sessions(4);
+
+    // クライアントは接続だけ張り、その上にセッションを 3 本開く。
+    let opening = async {
+        let connection = pair
+            .client
+            .connect_shared(pair.address, &config)
+            .await
+            .expect("connection is established");
+        let mut sessions = Vec::new();
+        for path in ["/first", "/second", "/third"] {
+            sessions.push(connection.open_session(path, None).await.expect("can open"));
+        }
+        (connection, sessions)
+    };
+    let accepting = async {
+        let connection = pair.accept_connection().await;
+        let mut sessions = Vec::new();
+        let mut paths = Vec::new();
+        for _ in 0..3 {
+            let incoming = connection.accept_session().await.expect("valid request");
+            paths.push(incoming.peek_request().path.clone());
+            sessions.push(incoming.accept().await.expect("can accept"));
+        }
+        (connection, sessions, paths)
+    };
+    let ((client_connection, client_sessions), (server_connection, server_sessions, paths)) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(opening, accepting) })
+            .await
+            .expect("all three sessions establish within the deadline");
+
+    assert_eq!(paths, vec!["/first", "/second", "/third"]);
+    assert_eq!(client_connection.count_sessions(), 3);
+    assert_eq!(server_connection.count_sessions(), 3);
+
+    // セッション ID はすべて異なる。
+    let mut ids: Vec<u64> =
+        client_sessions.iter().map(|session| session.to_id().to_stream_id().to_u64()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+
+    // どのセッションも独立して動く。
+    for (index, session) in client_sessions.iter().enumerate() {
+        session.send_datagram(format!("hello {index}").as_bytes()).expect("can send");
+    }
+    for (index, session) in server_sessions.iter().enumerate() {
+        let received = tokio::time::timeout(DEADLINE, session.read_datagram())
+            .await
+            .expect("arrives within the deadline")
+            .expect("valid datagram");
+        assert_eq!(received, format!("hello {index}").as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn routes_a_datagram_to_the_session_it_belongs_to() {
+    let pair = Pair::start();
+    let authority = format!("localhost:{}", pair.address.port());
+    let config = SessionConfig::new(&authority, "/a").with_max_sessions(2);
+
+    let opening = async {
+        let connection =
+            pair.client.connect_shared(pair.address, &config).await.expect("established");
+        let first = connection.open_session("/a", None).await.expect("can open");
+        let second = connection.open_session("/b", None).await.expect("can open");
+        (connection, first, second)
+    };
+    let accepting = async {
+        let connection = pair.accept_connection().await;
+        let first = connection
+            .accept_session()
+            .await
+            .expect("valid request")
+            .accept()
+            .await
+            .expect("can accept");
+        let second = connection
+            .accept_session()
+            .await
+            .expect("valid request")
+            .accept()
+            .await
+            .expect("can accept");
+        (connection, first, second)
+    };
+    let ((_client, client_first, client_second), (_server, server_first, server_second)) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(opening, accepting) })
+            .await
+            .expect("both sessions establish");
+
+    // 2 本目にだけ送る。1 本目の受信口へは流れてこないこと。
+    client_second.send_datagram(b"only for b").expect("can send");
+    let received = tokio::time::timeout(DEADLINE, server_second.read_datagram())
+        .await
+        .expect("arrives within the deadline")
+        .expect("valid datagram");
+    assert_eq!(received, b"only for b");
+
+    // 1 本目には何も届いていない。
+    let idle = tokio::time::timeout(Duration::from_millis(200), server_first.read_datagram()).await;
+    assert!(idle.is_err(), "the first session must not see the second session's datagram");
+
+    // 逆向きも同じ。
+    server_first.send_datagram(b"only for a").expect("can send");
+    let received = tokio::time::timeout(DEADLINE, client_first.read_datagram())
+        .await
+        .expect("arrives within the deadline")
+        .expect("valid datagram");
+    assert_eq!(received, b"only for a");
+}
+
+#[tokio::test]
+async fn routes_a_stream_to_the_session_it_belongs_to() {
+    let pair = Pair::start();
+    let authority = format!("localhost:{}", pair.address.port());
+    let config = SessionConfig::new(&authority, "/a").with_max_sessions(2);
+
+    let opening = async {
+        let connection =
+            pair.client.connect_shared(pair.address, &config).await.expect("established");
+        let first = connection.open_session("/a", None).await.expect("can open");
+        let second = connection.open_session("/b", None).await.expect("can open");
+        (connection, first, second)
+    };
+    let accepting = async {
+        let connection = pair.accept_connection().await;
+        let first = connection
+            .accept_session()
+            .await
+            .expect("valid request")
+            .accept()
+            .await
+            .expect("can accept");
+        let second = connection
+            .accept_session()
+            .await
+            .expect("valid request")
+            .accept()
+            .await
+            .expect("can accept");
+        (connection, first, second)
+    };
+    let ((_client, _client_first, client_second), (_server, server_first, server_second)) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(opening, accepting) })
+            .await
+            .expect("both sessions establish");
+
+    let sending = async {
+        let mut send = client_second.open_uni().await.expect("can open");
+        send.write_all(b"for the second session").await.expect("can write");
+        send.finish().expect("can finish");
+    };
+    let receiving = async {
+        let mut receive = server_second.accept_uni().await.expect("can accept");
+        receive.read_to_end(64 * 1024).await.expect("valid stream")
+    };
+    let (_, body) = tokio::time::timeout(DEADLINE, async { tokio::join!(sending, receiving) })
+        .await
+        .expect("the stream arrives within the deadline");
+    assert_eq!(body, b"for the second session");
+
+    // 1 本目のセッションには届かない。
+    let idle = tokio::time::timeout(Duration::from_millis(200), server_first.accept_uni()).await;
+    assert!(idle.is_err(), "the first session must not see the second session's stream");
+}
+
+#[tokio::test]
+async fn refuses_to_exceed_the_session_limit_the_peer_advertised() {
+    // サーバは 1 本しか受けないと通知する。
+    let identity = Identity::generate();
+    let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid literal");
+    let server_tls =
+        build_server_tls_config(vec![identity.certificate.clone()], identity.private_key)
+            .expect("certificate matches the key");
+    let server = WebTransportServer::bind_with_tls(bind, server_tls)
+        .expect("can bind")
+        .with_max_sessions(1);
+    let address = server.read_local_address().expect("bound");
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity.certificate).expect("valid certificate");
+    let client_tls = build_tls_config(roots).expect("ring provider is available");
+    let client = WebTransportClient::with_tls(client_tls).expect("can bind");
+
+    let authority = format!("localhost:{}", address.port());
+    let config = SessionConfig::new(&authority, "/only");
+
+    let opening = async {
+        let connection =
+            client.connect_shared(address, &config).await.expect("established");
+        let first = connection.open_session("/only", None).await.expect("can open");
+        let second = connection.open_session("/extra", None).await;
+        (connection, first, second)
+    };
+    let accepting = async {
+        let connection = tokio::time::timeout(DEADLINE, server.accept())
+            .await
+            .expect("a connection arrives")
+            .expect("still open")
+            .expect("http/3 setup succeeds");
+        let session = connection
+            .accept_session()
+            .await
+            .expect("valid request")
+            .accept()
+            .await
+            .expect("can accept");
+        (connection, session)
+    };
+    let ((_client_connection, _first, second), (_server_connection, _session)) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(opening, accepting) })
+            .await
+            .expect("the first session establishes");
+
+    assert!(
+        matches!(second, Err(Error::WouldExceedSessionLimit)),
+        "the second session must be refused locally, got {second:?}"
+    );
 }
 
 #[tokio::test]

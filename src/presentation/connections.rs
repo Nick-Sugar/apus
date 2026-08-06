@@ -1,0 +1,308 @@
+//! 1 本の QUIC 接続。複数の WebTransport セッションを載せられる。
+//!
+//! draft-ietf-webtrans-http3 §3 では、1 つの HTTP/3 接続の上に複数の WebTransport
+//! セッションを多重化できる。セッションごとに接続を張り直すより、TLS ハンドシェイクも
+//! 輻輳ウィンドウも共有できるぶん有利になる。
+//!
+//! 受信はこの層でまとめて引き受け、宛先セッションへ配る
+//! ([`crate::infrastructure::http3::dispatchers`])。各セッションが直接 quinn を
+//! 読むと、他のセッション宛のものを取りこぼす。
+
+use crate::application::use_cases::accept_sessions::{
+    accept_session, verify_web_transport_request,
+};
+use crate::application::use_cases::open_sessions::{PeerCapabilities, SessionRequest, begin_session};
+use crate::domain::errors::{Error, Http3ErrorCode, Result};
+use crate::domain::values::session_ids::SessionId;
+use crate::domain::values::stream_ids::StreamId;
+use crate::infrastructure::http3::connect_requests::{
+    ConnectRequest, read_connect_request, send_connect_request, write_connect_response,
+};
+use crate::infrastructure::http3::control_streams::{open_control_stream, read_peer_settings};
+use crate::infrastructure::http3::dispatchers::{BidirectionalStream, Dispatcher, drive};
+use crate::presentation::sessions::Session;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+/// HTTP/3 が確立した 1 本の接続。
+///
+/// クライアントもサーバもこの型を共有する。違うのはセッションの開き方だけで、
+/// クライアントは [`WebTransportConnection::open_session`]、サーバは
+/// [`WebTransportConnection::accept_session`] を使う。
+#[derive(Clone, Debug)]
+pub struct WebTransportConnection {
+    inner: Arc<ConnectionState>,
+}
+
+/// 接続を共有するための内側の状態。
+#[derive(Debug)]
+struct ConnectionState {
+    connection: quinn::Connection,
+    dispatcher: Dispatcher,
+    capabilities: PeerCapabilities,
+    /// 自分の制御ストリーム。閉じると相手が接続を落とすので保持し続ける。
+    #[allow(dead_code)]
+    control: Mutex<quinn::SendStream>,
+    /// 拡張 CONNECT を運ぶ双方向ストリームの受け口。サーバ側だけが用意する。
+    requests: Option<AsyncMutex<mpsc::UnboundedReceiver<BidirectionalStream>>>,
+    /// クライアント側で CONNECT に載せる `:authority`。
+    authority: Option<String>,
+}
+
+impl WebTransportConnection {
+    /// クライアントとして HTTP/3 を確立する。
+    pub async fn establish_as_client(
+        connection: quinn::Connection,
+        authority: &str,
+        max_sessions: u64,
+    ) -> Result<Self> {
+        let (dispatcher, control, capabilities) =
+            initialise(&connection, max_sessions).await?;
+        verify_client_side(&capabilities)?;
+        Ok(Self {
+            inner: Arc::new(ConnectionState {
+                connection,
+                dispatcher,
+                capabilities,
+                control: Mutex::new(control),
+                requests: None,
+                authority: Some(authority.to_string()),
+            }),
+        })
+    }
+
+    /// サーバとして HTTP/3 を確立する。
+    pub async fn establish_as_server(
+        connection: quinn::Connection,
+        max_sessions: u64,
+    ) -> Result<Self> {
+        let (dispatcher, control, capabilities) =
+            initialise(&connection, max_sessions).await?;
+        crate::application::use_cases::accept_sessions::verify_client_capabilities(
+            &capabilities,
+        )?;
+        let requests = dispatcher.accept_requests();
+        Ok(Self {
+            inner: Arc::new(ConnectionState {
+                connection,
+                dispatcher,
+                capabilities,
+                control: Mutex::new(control),
+                requests: Some(AsyncMutex::new(requests)),
+                authority: None,
+            }),
+        })
+    }
+
+    /// 相手のアドレスを返す。
+    pub fn to_peer_address(&self) -> SocketAddr {
+        self.inner.connection.remote_address()
+    }
+
+    /// 相手の対応状況を返す。
+    pub fn to_capabilities(&self) -> PeerCapabilities {
+        self.inner.capabilities
+    }
+
+    /// いま張られているセッション数を返す。
+    pub fn count_sessions(&self) -> usize {
+        self.inner.dispatcher.count_sessions()
+    }
+
+    /// 相手から GOAWAY を受け取っていればその識別子を返す。
+    ///
+    /// 受け取った後に新しいセッションを開いてはならない (RFC 9114 §5.2)。
+    pub fn peek_goaway(&self) -> Option<u64> {
+        self.inner.dispatcher.peek_goaway()
+    }
+
+    /// クライアントとして新しいセッションを開く。
+    ///
+    /// 同じ接続の上に何本でも開ける。相手が通知した上限
+    /// ([`PeerCapabilities::max_sessions`]) を超える要求は送らない。
+    pub async fn open_session(&self, path: &str, origin: Option<&str>) -> Result<Session> {
+        let authority = self
+            .inner
+            .authority
+            .as_deref()
+            .ok_or(Error::Http3(Http3ErrorCode::GeneralProtocolError))?;
+        self.verify_can_open()?;
+
+        let (mut send, mut receive) = self.inner.connection.open_bi().await?;
+        let stream_id = StreamId::try_from_u64(send.id().into())?;
+        let mut entity = begin_session(stream_id, &self.inner.capabilities)?;
+
+        // 応答より前に相手がストリームを開いてくることがあるので、先に登録する。
+        let session_id = entity.to_id();
+        let inbox = self.inner.dispatcher.register(session_id);
+
+        let request = SessionRequest { authority, path, origin };
+        let status = send_connect_request(&mut send, &mut receive, &request).await?;
+        if let Err(error) =
+            entity.record_connect_response(status, self.inner.capabilities.accepts_datagrams)
+        {
+            self.inner.dispatcher.unregister(session_id);
+            return Err(error);
+        }
+
+        Ok(Session::assemble(self.clone(), entity, send, receive, inbox))
+    }
+
+    /// 新しいセッションを開いてよいかを確かめる。
+    fn verify_can_open(&self) -> Result<()> {
+        if self.peek_goaway().is_some() {
+            return Err(Error::Closed);
+        }
+        let limit = usize::try_from(self.inner.capabilities.max_sessions).unwrap_or(usize::MAX);
+        if self.count_sessions() >= limit {
+            return Err(Error::WouldExceedSessionLimit);
+        }
+        Ok(())
+    }
+
+    /// サーバとして次の拡張 CONNECT を受け取る。
+    ///
+    /// 同じ接続の上で何度でも呼べる。接続が閉じられたら [`Error::Closed`]。
+    pub async fn accept_session(&self) -> Result<IncomingSession> {
+        let requests = self
+            .inner
+            .requests
+            .as_ref()
+            .ok_or(Error::Http3(Http3ErrorCode::GeneralProtocolError))?;
+        let (send, mut receive) = {
+            let mut guard = requests.lock().await;
+            guard.recv().await.ok_or(Error::Closed)?
+        };
+        let request = read_connect_request(&mut receive).await?;
+        verify_web_transport_request(&request)?;
+        Ok(IncomingSession {
+            connection: self.clone(),
+            request,
+            connect_send: send,
+            connect_recv: receive,
+        })
+    }
+
+    /// 内側の quinn 接続を借用する。
+    pub fn peek_quinn(&self) -> &quinn::Connection {
+        &self.inner.connection
+    }
+
+    /// 振り分け表を借用する。セッションの登録解除に使う。
+    pub(crate) fn peek_dispatcher(&self) -> &Dispatcher {
+        &self.inner.dispatcher
+    }
+
+    /// QUIC 接続ごと閉じる。載っているセッションはすべて終わる。
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        self.inner.connection.close(code.into(), reason);
+    }
+}
+
+/// 制御ストリームを交換し、受信の振り分けを始める。
+async fn initialise(
+    connection: &quinn::Connection,
+    max_sessions: u64,
+) -> Result<(Dispatcher, quinn::SendStream, PeerCapabilities)> {
+    let control = open_control_stream(connection, max_sessions).await?;
+    let exchange = read_peer_settings(connection).await?;
+
+    let dispatcher = Dispatcher::new();
+    dispatcher.adopt(exchange.control, exchange.early);
+    tokio::spawn(drive(connection.clone(), dispatcher.clone()));
+    Ok((dispatcher, control, exchange.capabilities))
+}
+
+/// クライアント側から見て、相手が WebTransport を受け入れるかを確かめる。
+fn verify_client_side(capabilities: &PeerCapabilities) -> Result<()> {
+    if !capabilities.supports_web_transport() {
+        return Err(Error::WebTransportUnsupported);
+    }
+    Ok(())
+}
+
+/// 拡張 CONNECT が届いたところまで進んだセッション。
+///
+/// [`IncomingSession::accept`] か [`IncomingSession::reject`] のどちらかを呼ぶこと。
+/// どちらも呼ばずに捨てると、クライアントは応答を待ち続ける。
+#[derive(Debug)]
+pub struct IncomingSession {
+    connection: WebTransportConnection,
+    request: ConnectRequest,
+    connect_send: quinn::SendStream,
+    connect_recv: quinn::RecvStream,
+}
+
+impl IncomingSession {
+    /// 受け取った拡張 CONNECT の内容を返す。受け入れ可否の判断材料。
+    pub const fn peek_request(&self) -> &ConnectRequest {
+        &self.request
+    }
+
+    /// この要求が乗っている接続を返す。
+    pub const fn peek_connection(&self) -> &WebTransportConnection {
+        &self.connection
+    }
+
+    /// 相手のアドレスを返す。
+    pub fn to_peer_address(&self) -> SocketAddr {
+        self.connection.to_peer_address()
+    }
+
+    /// セッションを受け入れて 200 を返す。
+    pub async fn accept(mut self) -> Result<Session> {
+        let stream_id = StreamId::try_from_u64(self.connect_send.id().into())?;
+        let mut entity = accept_session(stream_id)?;
+        let session_id = entity.to_id();
+
+        // 応答を書く前に登録する。クライアントは CONNECT を送った直後から
+        // ストリームを開いてよい (draft-ietf-webtrans-http3 §4.2)。
+        let inbox = self.connection.peek_dispatcher().register(session_id);
+
+        write_connect_response(&mut self.connect_send, 200).await?;
+        let accepts_datagrams = self.connection.to_capabilities().accepts_datagrams;
+        if let Err(error) = entity.record_connect_accepted(accepts_datagrams) {
+            self.connection.peek_dispatcher().unregister(session_id);
+            return Err(error);
+        }
+
+        Ok(Session::assemble(
+            self.connection,
+            entity,
+            self.connect_send,
+            self.connect_recv,
+            inbox,
+        ))
+    }
+
+    /// セッションを拒否する。
+    ///
+    /// `status` は 4xx か 5xx。CONNECT ストリームは応答を書いてから閉じるが、
+    /// QUIC 接続は開いたままにする。同じ接続で別のセッションを受けられる。
+    pub async fn reject(mut self, status: u16) -> Result<()> {
+        write_connect_response(&mut self.connect_send, status).await?;
+        self.connect_send.finish()?;
+        Ok(())
+    }
+
+    /// 拒否したうえで QUIC 接続も閉じる。
+    pub async fn reject_and_close(self, status: u16) -> Result<()> {
+        let connection = self.connection.clone();
+        let outcome = self.reject(status).await;
+        connection.close(
+            u32::try_from(Http3ErrorCode::RequestRejected.to_u64()).unwrap_or(0),
+            b"connect rejected",
+        );
+        connection.inner.connection.closed().await;
+        outcome
+    }
+}
+
+/// セッション ID から、そのセッションが所属する接続を辿るための補助。
+pub(crate) fn unregister_session(connection: &WebTransportConnection, session_id: SessionId) {
+    connection.peek_dispatcher().unregister(session_id);
+}
+
+// このモジュールは接続がないと何も確かめられないため、単体テストは置かない。
+// 振る舞いは tests/ の結合テストが両端を立てて検証する。

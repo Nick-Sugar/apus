@@ -23,6 +23,7 @@ use rustport::infrastructure::transports::{ALPN_H3, build_tls_config};
 use rustport::{Error, SessionConfig, WebTransportClient};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// 個々のテストが待つ上限。これを超えたら握手が進んでいない。
@@ -37,6 +38,10 @@ enum Behaviour {
     WithholdsSupport,
     /// SETTINGS は出すが、拡張 CONNECT を 404 で拒否する。
     RejectsConnect,
+    /// セッションを受け入れた直後に GOAWAY を送る。
+    SendsGoAway,
+    /// 知らない型 (GREASE) の単方向ストリームを開く。
+    OpensGreaseStream,
 }
 
 /// 立ち上げたテストサーバ。
@@ -137,7 +142,50 @@ async fn serve_connection(connection: quinn::Connection, behaviour: Behaviour) {
         return;
     }
     send.write_all(&build_ok_response()).await.expect("can write");
+
+    if behaviour == Behaviour::SendsGoAway {
+        // 制御ストリームの SETTINGS の後ろに GOAWAY を続ける。
+        control_send.write_all(&build_goaway(0)).await.expect("can write");
+    }
+    if behaviour == Behaviour::OpensGreaseStream {
+        tokio::spawn(open_grease_stream(connection.clone()));
+    }
+    // 制御ストリームは接続が続く限り開いたままにする。
+    let held = control_send;
     echo_forever(connection, receive).await;
+    drop(held);
+}
+
+/// 知らない型の単方向ストリームを開き、相手が読み取りを中止するのを待つ。
+async fn open_grease_stream(connection: quinn::Connection) {
+    let Ok(mut stream) = connection.open_uni().await else {
+        return;
+    };
+    let mut header = Vec::new();
+    // GREASE のストリーム型 (`0x1f * 5 + 0x21`)。
+    let mut buffer = [0u8; 8];
+    let mut writer = Writer::new(&mut buffer);
+    writer.write_var_int_from(0x1f * 5 + 0x21).expect("room");
+    header.extend_from_slice(writer.peek_written());
+    header.extend(b"nobody should read this");
+    let _ = stream.write_all(&header).await;
+
+    // 相手が STOP_SENDING を返せばここが解決する。溜め込む実装では永遠に返らない。
+    if let Ok(Some(code)) = stream.stopped().await {
+        GREASE_STOP_CODE.store(u64::from(code) as usize, Ordering::SeqCst);
+    }
+}
+
+/// GREASE ストリームに返ってきた `STOP_SENDING` のコード。
+static GREASE_STOP_CODE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// GOAWAY フレームを組み立てる。
+fn build_goaway(identifier: u64) -> Vec<u8> {
+    let mut buffer = [0u8; 32];
+    let mut writer = Writer::new(&mut buffer);
+    encode_http3_frame(&Http3Frame::GoAway { identifier }, &mut writer).expect("room");
+    let written = writer.to_position();
+    buffer[..written].to_vec()
 }
 
 /// データグラムとストリームをそのまま返し続ける。
@@ -348,6 +396,40 @@ async fn refuses_a_server_whose_certificate_is_not_trusted() {
         .await
         .expect("gives up within the deadline");
     assert!(result.is_err(), "an untrusted certificate must not establish a session");
+}
+
+#[tokio::test]
+async fn notices_a_goaway_and_stops_opening_sessions() {
+    let server = TestServer::start(Behaviour::SendsGoAway);
+    let session = connect_to(&server).await;
+    let connection = session.peek_connection().clone();
+
+    // GOAWAY は確立の後に届く。制御ストリームを読み続けていなければ気づけない。
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while connection.peek_goaway().is_none() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(connection.peek_goaway(), Some(0), "the goaway identifier must be recorded");
+
+    // GOAWAY を受けた後に新しいセッションを開いてはならない (RFC 9114 §5.2)。
+    assert!(matches!(connection.open_session("/another", None).await, Err(Error::Closed)));
+}
+
+#[tokio::test]
+async fn stops_reading_a_stream_type_it_does_not_know() {
+    // 知らない型を溜め込む実装だと、相手はストリームを開き続けるだけでこちらの
+    // 資源を握れる。読み取りを中止して手放すこと。
+    let server = TestServer::start(Behaviour::OpensGreaseStream);
+    let _session = connect_to(&server).await;
+
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while GREASE_STOP_CODE.load(Ordering::SeqCst) == usize::MAX
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // H3_STREAM_CREATION_ERROR = 0x0103。
+    assert_eq!(GREASE_STOP_CODE.load(Ordering::SeqCst), 0x0103);
 }
 
 #[tokio::test]

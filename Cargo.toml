@@ -18,6 +18,9 @@ categories = ["network-programming"]
 default = ["clients", "servers"]
 clients = []
 servers = []
+# サーバ証明書の検証を省く実装を有効にする。中間者攻撃を検出できなくなるため、
+# ローカルのテストサーバ以外では使わないこと。
+dangerous-no-verification = []
 
 [profile.release]
 opt-level = "z"

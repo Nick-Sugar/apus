@@ -17,10 +17,14 @@
 //! - 鍵共有: X25519 のみ。
 //! - 認証: サーバ認証のみ。クライアント証明書と PSK / 0-RTT は非対応。
 
+pub mod clients;
 pub mod extensions;
 pub mod key_schedules;
 pub mod messages;
 pub mod transcripts;
+pub mod verifiers;
 
+pub use clients::{ClientConfig, ClientHandshake};
 pub use key_schedules::KeySchedule;
 pub use transcripts::Transcript;
+pub use verifiers::ServerVerifier;

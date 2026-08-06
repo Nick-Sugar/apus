@@ -138,7 +138,7 @@ pub fn write_client_hello(
     fields: &ClientHelloFields<'_>,
     writer: &mut Writer<'_>,
 ) -> Result<(), CodecError> {
-    write_message(writer, handshake_types::CLIENT_HELLO, |body| {
+    write_handshake_message(writer, handshake_types::CLIENT_HELLO, |body| {
         body.write_u16(VERSION_TLS12)?;
         body.write_bytes(fields.random)?;
         write_u8_prefixed(body, fields.legacy_session_id)?;
@@ -189,11 +189,13 @@ pub fn write_finished(
     verify_data: &[u8; DIGEST_LEN],
     writer: &mut Writer<'_>,
 ) -> Result<(), CodecError> {
-    write_message(writer, handshake_types::FINISHED, |body| body.write_bytes(verify_data))
+    write_handshake_message(writer, handshake_types::FINISHED, |body| body.write_bytes(verify_data))
 }
 
 /// メッセージひとつを、本体の書き出しを閉包に委ねて書く。
-fn write_message<F>(
+///
+/// 3 バイトの長さフィールドは場所を空けておき、本体を書き終えてから埋める。
+pub fn write_handshake_message<F>(
     writer: &mut Writer<'_>,
     message_type: u8,
     write_body: F,
@@ -214,7 +216,7 @@ where
 }
 
 /// 1 バイト長を前置してバイト列を書く。
-fn write_u8_prefixed(writer: &mut Writer<'_>, data: &[u8]) -> Result<(), CodecError> {
+pub fn write_u8_prefixed(writer: &mut Writer<'_>, data: &[u8]) -> Result<(), CodecError> {
     let len = u8::try_from(data.len()).map_err(|_| CodecError::MalformedField)?;
     writer.write_u8(len)?;
     writer.write_bytes(data)
@@ -484,7 +486,7 @@ mod tests {
     fn build_server_hello(random: [u8; RANDOM_LEN], session_id: &[u8]) -> Vec<u8> {
         let mut buffer = [0u8; 256];
         let mut writer = Writer::new(&mut buffer);
-        write_message(&mut writer, handshake_types::SERVER_HELLO, |body| {
+        write_handshake_message(&mut writer, handshake_types::SERVER_HELLO, |body| {
             body.write_u16(VERSION_TLS12)?;
             body.write_bytes(&random)?;
             write_u8_prefixed(body, session_id)?;

@@ -1,0 +1,61 @@
+# rustdoc の出力を GitHub Pages へ公開する。
+#
+# 使う前にリポジトリの Settings → Pages → Source を "GitHub Actions" にすること。
+# 既定の "Deploy from a branch" のままだと、この workflow が作った成果物は
+# 公開されず、失敗もしないまま何も起きない。
+name: docs
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# 同じ内容を二重に公開しない。走っている途中に push が来たら新しいほうを採る。
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # 説明文の中の例も試験の対象。ここで落としておかないと、
+      # 動かない例を載せたドキュメントを公開することになる。
+      - name: Run the documentation tests
+        run: cargo test --doc
+
+      # 警告を残したまま公開しない。リンク切れは lints で deny してあるが、
+      # missing_docs などの warn もここでは通さない。
+      - name: Generate the documentation
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # `--no-deps` の出力には根の index.html が無い。Pages の入口は根なので、
+      # クレートのページへ送る 1 枚を置く。
+      - name: Point the root at the crate page
+        run: |
+          echo '<meta http-equiv="refresh" content="0; url=rustport/index.html">' > target/doc/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/doc
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

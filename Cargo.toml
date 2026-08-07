@@ -3,9 +3,11 @@ name = "rustport"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.87"
-description = "WebTransport (HTTP/3 over QUIC) client built on quinn and rustls"
+description = "WebTransport (HTTP/3 over QUIC) client and server built on quinn and rustls"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Nick-Sugar/rustport"
+documentation = "https://docs.rs/rustport"
+readme = "README.md"
 keywords = ["webtransport", "quic", "http3", "networking"]
 categories = ["network-programming"]
 
@@ -37,9 +39,29 @@ lto = true
 codegen-units = 1
 strip = true
 
+# docs.rs は既定で複数のターゲットに対して組む。標的依存の分岐は quinn と rustls の
+# 内側にあり本クレートには無いので、1 つ組めば同じものが出る。
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
 [lints.rust]
 missing_debug_implementations = "warn"
+# 公開する項目に説明が無いまま増えるのを止める。
+missing_docs = "warn"
 unsafe_code = "forbid"
+
+# rustdoc の診断。ここに置くと `cargo doc` と `cargo test --doc` の両方に効く。
+[lints.rustdoc]
+# リンク切れは黙って通ると腐る。名前を変えた項目への参照はここで落とす。
+broken_intra_doc_links = "deny"
+# 公開項目の説明から非公開項目へ張ると、読み手には辿れないリンクになる。
+private_intra_doc_links = "warn"
+# ```no_run の綴りを間違えた例は「試験されないコード」になり、静かに古びる。
+invalid_codeblock_attributes = "deny"
+invalid_rust_codeblocks = "deny"
+invalid_html_tags = "warn"
+bare_urls = "warn"
+missing_crate_level_docs = "warn"
 
 [lints.clippy]
 needless_pass_by_value = "warn"

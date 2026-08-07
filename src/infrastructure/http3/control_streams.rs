@@ -10,6 +10,7 @@
 //! [`dispatchers::Dispatcher::adopt`] へ渡し、以後 GOAWAY のために読み続けてもらう。
 //!
 //! [`dispatchers`]: super::dispatchers
+//! [`dispatchers::Dispatcher::adopt`]: super::dispatchers::Dispatcher::adopt
 
 use crate::application::use_cases::open_sessions::{
     PeerCapabilities, read_peer_capabilities, write_client_settings,

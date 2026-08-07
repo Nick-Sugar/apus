@@ -280,6 +280,31 @@ cargo clippy --all-targets
 
 ---
 
+## ドキュメント
+
+```bash
+cargo doc --no-deps --open
+```
+
+内部の作りまで見るなら `--document-private-items` を足す。DDD の層ごとにモジュール
+説明を置いてあるので、`domain` から読むと状態遷移が追いやすい。
+
+診断の設定は [Cargo.toml](Cargo.toml) の `[lints.rustdoc]` にまとめてある。
+**リンク切れと壊れたコード例は `deny`。** 項目の名前を変えたときに説明文の参照が
+取り残されると、そこでビルドが落ちる。警告のままにすると出力を見ない限り気づけず、
+公開されたドキュメントの中でだけリンクが死ぬ。
+
+説明文の中のコード例は `cargo test --doc` の対象。`no_run` は「型は合うが実行は
+しない」の意味で、ソケットを開く例に付けている。コンパイルは通るので、API を
+変えれば例も一緒に落ちる。
+
+`master` への push で [.github/workflows/docs.yml](.github/workflows/docs.yml) が
+生成して GitHub Pages へ公開する。使う前にリポジトリの Settings → Pages → Source を
+"GitHub Actions" にすること。既定の "Deploy from a branch" のままだと、成果物は
+公開されず、失敗もしない。
+
+---
+
 ## ライセンス
 
 MIT または Apache-2.0 のデュアルライセンス。

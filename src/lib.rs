@@ -1,7 +1,7 @@
 //! # rustport
 //!
-//! WebTransport (HTTP/3 over QUIC) のクライアント。QUIC は [`quinn`]、TLS と証明書
-//! 検証は [`rustls`] に委ね、本クレートはその上の層を担う。
+//! WebTransport (HTTP/3 over QUIC) のクライアントとサーバ。QUIC は [`quinn`]、TLS と
+//! 証明書検証は [`rustls`] に委ね、本クレートはその上の層を担う。
 //!
 //! ## 責務の分担
 //!
@@ -34,6 +34,14 @@
 //!      ↑
 //! infrastructure  ワイヤフォーマットのコーデックと、quinn / rustls との境界。
 //! ```
+//!
+//! ## 型の層
+//!
+//! | 型 | 単位 | 役割 |
+//! |----|------|------|
+//! | [`WebTransportClient`] / [`WebTransportServer`] | プロセス | UDP ソケットと TLS 設定 |
+//! | [`WebTransportConnection`] | QUIC 接続 | HTTP/3 の初期化と受信の振り分け |
+//! | [`Session`] | WebTransport セッション | ストリームとデータグラム |
 //!
 //! ## クライアント
 //!
@@ -89,10 +97,32 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## 1 接続に複数セッション
+//!
+//! 同じ QUIC 接続の上に何本でもセッションを載せられる。TLS ハンドシェイクも輻輳
+//! ウィンドウも共有できるので、セッションごとに接続を張り直すより有利。
+//!
+//! ```no_run
+//! use rustport::{SessionConfig, WebTransportClient};
+//!
+//! # async fn run() -> rustport::Result<()> {
+//! # let client = WebTransportClient::open()?;
+//! # let address = "127.0.0.1:4433".parse().expect("valid address");
+//! # let config = SessionConfig::new("example.com", "/");
+//! let connection = client.connect_shared(address, &config).await?;
+//! let chat = connection.open_session("/chat", None).await?;
+//! let telemetry = connection.open_session("/telemetry", None).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! 受信は [`WebTransportConnection`] がまとめて引き受け、宛先セッションへ配る。
+//! 各セッションが直接 quinn を読むと、他のセッション宛を取りこぼすため。
 
+// 診断の設定は `Cargo.toml` の `[lints]` にまとめてある。ここに置くのは
+// クレート単位でしか指定できないものだけ。
 #![doc(html_root_url = "https://docs.rs/rustport/0.2.0")]
-#![warn(missing_docs)]
-#![warn(rustdoc::broken_intra_doc_links)]
 
 pub mod application;
 pub mod domain;

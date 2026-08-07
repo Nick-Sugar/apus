@@ -1,9 +1,9 @@
 //! セッションの台帳。
 //!
 //! 1 本の QUIC コネクション上に複数の WebTransport セッションが同居しうる
-//! (draft-ietf-webtrans-http3 §3)。[`StreamRegistry`] と同じくソート済み `Vec` で保持する。
-//!
-//! [`StreamRegistry`]: crate::domain::entities::stream_registries::StreamRegistry
+//! (draft-ietf-webtrans-http3 §3)。セッション ID 昇順のソート済み `Vec` で保持し、
+//! 探索は二分探索で行う。同時に載るセッションは多くて数十本なので、`HashMap` の
+//! ハッシュ計算と確保より、連続した領域を舐めるほうが速く、かつ軽い。
 
 use crate::domain::entities::sessions::Session;
 use crate::domain::errors::{Error, Http3ErrorCode, Result};

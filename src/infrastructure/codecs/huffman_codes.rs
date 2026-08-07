@@ -8,7 +8,7 @@
 //! 値は RFC 7541 Appendix B が規定する。手で写すと必ず間違うので、[`CODES`] は
 //! 符号長と符号の両方を持たせ、**長さだけから正典的ハフマンの手順で符号を導出し、
 //! 表の符号と全 257 件一致すること**をテストで固定してある
-//! ([`tests::derives_every_code_from_its_length_alone`])。
+//! (`tests::derives_every_code_from_its_length_alone`)。
 //!
 //! この照合は「どの記号がどの長さか」の入れ替わりも検出する。Kraft 等式だけでは
 //! 入れ替わりが通ってしまうため、それだけでは足りない。

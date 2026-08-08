@@ -569,7 +569,7 @@ async fn ends_the_receive_paths_when_the_peer_closes_the_session() {
     // 応用側が書く受信ループは `while let Ok(..) = session.read_datagram()`。
     // 相手が閉じてもこれが終わらないと、セッションごとにタスクが残り続ける。
     let pair = Pair::start();
-    let (mut client_session, server_session) = establish(&pair).await;
+    let (client_session, server_session) = establish(&pair).await;
 
     client_session.close(9, "goodbye").await.expect("can close");
 
@@ -600,9 +600,71 @@ async fn ends_the_receive_paths_when_the_peer_disappears() {
 }
 
 #[tokio::test]
+async fn closes_a_session_that_is_shared_across_tasks() {
+    // 3 経路を並行に扱うには `Arc<Session>` が要る。そこから閉じられないと、
+    // 終了カプセルを送る道が実質ふさがる。共有参照だけで閉じられること。
+    use std::sync::Arc;
+
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let client_session = Arc::new(client_session);
+
+    // 受信を待たせたまま、別のタスクから閉じる。
+    let reader = Arc::clone(&client_session);
+    let reading = tokio::spawn(async move { reader.read_datagram().await });
+    let closer = Arc::clone(&client_session);
+    closer.close(9, "goodbye").await.expect("a shared session can be closed");
+
+    assert!(client_session.to_state().is_terminal(), "closing must move the state machine");
+
+    let info = tokio::time::timeout(DEADLINE, server_session.wait_closed())
+        .await
+        .expect("arrives within the deadline")
+        .expect("valid capsule");
+    assert_eq!(info.code, 9);
+    assert_eq!(info.to_reason(), "goodbye");
+
+    // 待たせていた受信も畳まれること。
+    let outcome = tokio::time::timeout(TEARDOWN_DEADLINE, reading).await;
+    assert!(outcome.is_ok(), "the waiting reader must not be left behind");
+}
+
+#[tokio::test]
+async fn writes_one_capsule_even_when_closed_twice() {
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    client_session.close(9, "goodbye").await.expect("can close");
+    // 2 度目は何も書かずに戻る。書くと相手は 2 通目のカプセルを読むことになる。
+    client_session.close(1, "again").await.expect("closing twice is not an error");
+
+    let info = tokio::time::timeout(DEADLINE, server_session.wait_closed())
+        .await
+        .expect("arrives within the deadline")
+        .expect("valid capsule");
+    assert_eq!(info.code, 9, "the first close is the one that counts");
+}
+
+#[tokio::test]
+async fn reflects_the_peer_close_without_being_asked() {
+    // 見張り役が状態機械も進めること。`wait_closed` を呼ばない応用でも、
+    // 終わったセッションを「まだ使える」と言わない。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    assert!(server_session.is_ready());
+
+    client_session.close(3, "bye").await.expect("can close");
+
+    // 受信が畳まれるのを待てば、状態も進んでいる。
+    let _ = tokio::time::timeout(TEARDOWN_DEADLINE, server_session.read_datagram()).await;
+    assert!(!server_session.is_ready(), "a closed session must not look usable");
+    assert_eq!(server_session.to_close_info().expect("closed").code, 3);
+}
+
+#[tokio::test]
 async fn reports_the_close_capsule_to_the_other_end() {
     let pair = Pair::start();
-    let (mut client_session, mut server_session) = establish(&pair).await;
+    let (client_session, server_session) = establish(&pair).await;
 
     let closing = async {
         client_session.close(9, "goodbye").await.expect("can close");

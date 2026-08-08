@@ -51,7 +51,7 @@
 //! # async fn run() -> rustport::Result<()> {
 //! let client = WebTransportClient::open()?;
 //! let address = "127.0.0.1:4433".parse().expect("valid address");
-//! let mut session = client
+//! let session = client
 //!     .connect(address, &SessionConfig::new("example.com", "/echo"))
 //!     .await?;
 //!

@@ -49,7 +49,7 @@ async fn main() -> rustport::Result<()> {
     let client = WebTransportClient::open()?;
     let address = "203.0.113.10:4433".parse().expect("valid address");
 
-    let mut session = client
+    let session = client
         .connect(address, &SessionConfig::new("example.com:4433", "/echo"))
         .await?;
 
@@ -143,6 +143,28 @@ let telemetry = connection.open_session("/telemetry", None).await?;
 
 受信は接続側でまとめて引き受け、宛先セッションへ配る。各セッションが直接 quinn を
 読むと、他のセッション宛を取りこぼすため。
+
+### セッションは共有できる
+
+`Session` の操作はすべて共有参照で足りる。データグラムとストリームを別のタスクで
+並行に扱うには `Arc<Session>` に入れることになるので、そこから閉じられないと
+終了カプセルを送る道が実質ふさがる。
+
+```rust
+let session = Arc::new(session);
+
+let reading = tokio::spawn({
+    let session = Arc::clone(&session);
+    async move { while let Ok(payload) = session.read_datagram().await { /* ... */ } }
+});
+
+// 受信を待たせたままでも閉じられる。
+session.close(0, "done").await?;
+```
+
+閉じると受信キューも畳まれるので、待っているタスクは `Error::Closed` で戻る。
+相手から閉じられた場合も同じで、`wait_closed` を呼んでいなくても状態は終了を映す。
+二重に閉じてもカプセルは 1 度しか出ない。
 
 ### 型の層
 
@@ -259,7 +281,7 @@ quinn の既定はアイドルタイムアウト 30 秒・生存確認なしで�
 cargo test
 ```
 
-206 テスト (単体 169 + 結合 33 + doc 4)。結合テストは 3 系統ある。
+209 テスト (単体 169 + 結合 36 + doc 4)。結合テストは 3 系統ある。
 
 `cargo audit` を [.github/workflows/audit.yml](.github/workflows/audit.yml) で
 週次と push のたびに回す。依存を更新していなくても勧告のほうが後から出るので、
@@ -286,6 +308,8 @@ push のときだけでは動きの止まった時期に気づけない。
 - 相手が通知したセッション数の上限を超えないか
 - **相手が去ったときに受信が終わるか。** セッションを閉じられた場合と、接続ごと
   消えた場合の両方。終わらないと、応用が書く受信ループがセッションごとに残る
+- **`Arc<Session>` から閉じられるか。** 受信を待たせたまま別のタスクから閉じ、
+  待っていた側も畳まれること。二重に閉じてもカプセルが 1 度しか出ないこと
 
 **[tests/browser_shaped_requests.rs](tests/browser_shaped_requests.rs)** — **手書きの
 ブラウザ相当クライアント**を本クレートのサーバにぶつける。自前クライアントが選ばない

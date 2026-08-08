@@ -29,6 +29,7 @@ use crate::infrastructure::codecs::http3_frames::{
 };
 use crate::infrastructure::http3::readers::{read_frame, read_var_int};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -46,6 +47,19 @@ pub const MAX_PENDING_STREAMS: usize = 32;
 /// 捨てるのが筋。ストリームの 2 本は QUIC の同時ストリーム上限で頭打ちになる
 /// (受け取っても閉じるまで枠は空かない)。
 pub const MAX_QUEUED_DATAGRAMS: usize = 64;
+
+// ストリームの型を待つのに**期限は置かない。**
+//
+// 置きたくなる。型を送らずに開くだけの相手が、接続あたりのストリーム上限ぶん
+// タスクを居座らせられるため。だが**開いたまま黙っているのは正当**で、相手は
+// 後から書いてよい。期限で `STOP_SENDING` を返すと、正当なストリームを潰す。
+//
+// 実測 (Chromium 141): 期限を 10 秒にすると接続の約 10 秒後に、3 秒にすると
+// 約 3 秒後に、ブラウザが `Connection lost` で落ちた。どの経路で落ちるかは
+// 操作の間隔で動き、経路には依存しなかった。
+//
+// 居座る数は QUIC の同時ストリーム上限 (単方向 64・双方向 64) で既に頭打ち。
+// 待ちごとの資源は未来 1 つと受信ハンドル 1 つで、そこが本来の防波堤。
 
 /// 双方向ストリームの組。
 pub type BidirectionalStream = (quinn::SendStream, quinn::RecvStream);
@@ -97,6 +111,8 @@ struct Routes {
 pub struct Dispatcher {
     routes: Arc<Mutex<Routes>>,
     goaway: Arc<Mutex<Option<u64>>>,
+    /// 制御ストリームの席が埋まっているか。接続に 1 本だけ。
+    control_taken: Arc<AtomicBool>,
 }
 
 impl core::fmt::Debug for Dispatcher {
@@ -111,7 +127,11 @@ impl core::fmt::Debug for Dispatcher {
 impl Dispatcher {
     /// 空の振り分け表を作る。
     pub fn new() -> Self {
-        Self { routes: Arc::new(Mutex::new(Routes::default())), goaway: Arc::new(Mutex::new(None)) }
+        Self {
+            routes: Arc::new(Mutex::new(Routes::default())),
+            goaway: Arc::new(Mutex::new(None)),
+            control_taken: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// セッションを登録し、受信キューを返す。
@@ -153,6 +173,8 @@ impl Dispatcher {
     /// SETTINGS を読む都合で、ディスパッチャが回り出す前に何本か受け取っている。
     /// それらをここで本来の扱いに戻す。
     pub fn adopt(&self, control: quinn::RecvStream, early: Vec<(u64, quinn::RecvStream)>) {
+        // 制御ストリームの席はここで埋まる。以後に来るものは 2 本目。
+        let _ = self.claim_control_stream();
         let dispatcher = self.clone();
         tokio::spawn(async move {
             drain_control_stream(&dispatcher, control).await;
@@ -181,11 +203,27 @@ impl Dispatcher {
         self.goaway.lock().ok().and_then(|goaway| *goaway)
     }
 
+    /// 制御ストリームの席を取る。既に埋まっていれば [`false`]。
+    ///
+    /// 制御ストリームは接続に 1 本 (RFC 9114 §6.2.1)。確立時に読んだぶんは
+    /// [`Dispatcher::adopt`] が席を埋めるので、ここへ来るのは 2 本目以降。
+    fn claim_control_stream(&self) -> bool {
+        !self.control_taken.swap(true, Ordering::Relaxed)
+    }
+
     /// GOAWAY を記録する。
+    ///
+    /// 識別子は増えてはならない (RFC 9114 §5.2)。増えたら `H3_ID_ERROR` に
+    /// あたる違反なので、記録せず捨てる。上げ直しを受け入れると、一度
+    /// 「開くな」と言われた範囲が後から緩む。
     fn record_goaway(&self, identifier: u64) {
-        if let Ok(mut goaway) = self.goaway.lock() {
-            *goaway = Some(identifier);
+        let Ok(mut goaway) = self.goaway.lock() else {
+            return;
+        };
+        if goaway.is_some_and(|previous| identifier > previous) {
+            return;
         }
+        *goaway = Some(identifier);
     }
 
     /// データグラムを宛先へ配る。宛先が無いか、溜まりすぎていれば捨てる。
@@ -332,6 +370,8 @@ fn route_datagram(dispatcher: &Dispatcher, payload: &[u8]) {
 }
 
 /// 単方向ストリームの型を読んで振り分ける。
+///
+/// 期限は置かない。理由は [`MAX_QUEUED_DATAGRAMS`] の下の注記を参照。
 async fn classify_unidirectional(dispatcher: Dispatcher, mut receiver: quinn::RecvStream) {
     let Ok(stream_type) = read_var_int(&mut receiver).await else {
         return;
@@ -353,7 +393,14 @@ async fn route_unidirectional(
             forward_web_transport_stream(&dispatcher, receiver).await;
         }
         stream_types::CONTROL => {
-            drain_control_stream(&dispatcher, receiver).await;
+            // 制御ストリームは接続に 1 本だけ。2 本目は
+            // `H3_STREAM_CREATION_ERROR` (RFC 9114 §6.2.1)。読み続けると、
+            // 2 本目から来た GOAWAY を本物と取り違える。
+            if dispatcher.claim_control_stream() {
+                drain_control_stream(&dispatcher, receiver).await;
+                return;
+            }
+            abort_reading(receiver);
         }
         stream_types::QPACK_ENCODER | stream_types::QPACK_DECODER => {
             // 動的テーブルの容量を 0 で通知しているので、相手はここへ表の更新を
@@ -528,6 +575,30 @@ mod tests {
         // 側に回してはならない。
         assert_eq!(queue[0], 0, "the first arrival must survive the flood");
         assert_eq!(queue[MAX_PENDING_STREAMS - 1], MAX_PENDING_STREAMS - 1);
+    }
+
+    #[test]
+    fn refuses_to_raise_a_recorded_goaway() {
+        // RFC 9114 §5.2 は識別子の増加を H3_ID_ERROR と定める。上げ直しを
+        // 受け入れると、一度「開くな」と言われた範囲が後から緩む。
+        let dispatcher = Dispatcher::new();
+        dispatcher.record_goaway(8);
+        assert_eq!(dispatcher.peek_goaway(), Some(8));
+
+        dispatcher.record_goaway(4);
+        assert_eq!(dispatcher.peek_goaway(), Some(4), "narrowing is allowed");
+
+        dispatcher.record_goaway(64);
+        assert_eq!(dispatcher.peek_goaway(), Some(4), "widening must be ignored");
+    }
+
+    #[test]
+    fn gives_the_control_stream_seat_to_the_first_claimant_only() {
+        // 制御ストリームは接続に 1 本 (RFC 9114 §6.2.1)。2 本目から来た GOAWAY を
+        // 本物と取り違えない。
+        let dispatcher = Dispatcher::new();
+        assert!(dispatcher.claim_control_stream());
+        assert!(!dispatcher.claim_control_stream());
     }
 
     #[test]

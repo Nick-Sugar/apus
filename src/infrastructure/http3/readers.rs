@@ -13,6 +13,11 @@ use crate::infrastructure::codecs::var_ints::{decode_var_int, measure_encoded_le
 /// だけでこちらが数エクサバイトの確保を試みる。
 pub const MAX_FRAME_LEN: usize = 1 << 20;
 
+/// 1 回の読み取りで受ける最大バイト数。
+///
+/// 確保を相手の申告ではなく実際の受信に追従させるための刻み。
+const READ_CHUNK_LEN: usize = 8 * 1024;
+
 /// 可変長整数を 1 つ読む。
 pub async fn read_var_int(stream: &mut quinn::RecvStream) -> Result<u64> {
     let mut encoded = [0u8; 8];
@@ -44,9 +49,28 @@ pub async fn read_frame_body(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> 
     if length > MAX_FRAME_LEN {
         return Err(Error::Codec(CodecError::MalformedField));
     }
-    let mut payload = vec![0u8; length];
-    stream.read_exact(&mut payload).await?;
-    Ok(payload)
+    read_exactly(stream, length).await
+}
+
+/// `length` バイトを、**実際に届いた量だけ**確保しながら読む。
+///
+/// `vec![0u8; length]` を先に置いて `read_exact` を待つと、確保する量が受信量では
+/// なく相手の申告で決まる。数バイト送って上限いっぱいを掴ませ、あとは黙って
+/// いられる。上限があっても、握らせ続けられること自体は変わらない。
+///
+/// 確保を実際の受信に追従させれば、相手が握らせられる量は相手が送った量で
+/// 頭打ちになる。
+async fn read_exactly(stream: &mut quinn::RecvStream, length: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut scratch = [0u8; READ_CHUNK_LEN];
+    while body.len() < length {
+        let take = (length - body.len()).min(READ_CHUNK_LEN);
+        let Some(read) = stream.read(&mut scratch[..take]).await? else {
+            return Err(Error::Codec(CodecError::UnexpectedEnd));
+        };
+        body.extend_from_slice(&scratch[..read]);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]

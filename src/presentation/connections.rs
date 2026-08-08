@@ -141,6 +141,12 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// GOAWAY フレームを組み立てる作業バッファの大きさ。
 const GOAWAY_BUFFER_LEN: usize = 16;
 
+/// 相手の SETTINGS を待つ上限。
+///
+/// 向きを問わない。相手が制御ストリームを開かないまま黙る形は、こちらが
+/// クライアントでもサーバでも同じ。
+const SETTINGS_DEADLINE: Duration = Duration::from_secs(10);
+
 /// サーバが段階的終了の 1 段階目に通知する識別子。
 ///
 /// RFC 9114 §5.2 が定める手順そのもの。「段階的に終了しようとしている端点は、
@@ -480,7 +486,13 @@ async fn initialise(
     max_sessions: u64,
 ) -> Result<(Dispatcher, quinn::SendStream, PeerCapabilities)> {
     let control = open_control_stream(connection, max_sessions).await?;
-    let exchange = read_peer_settings(connection).await?;
+    // 期限はクライアント側にも要る。相手が握手だけ済ませて制御ストリームを
+    // 開かないと、`connect` が永久に返らない。生存確認を入れているので
+    // アイドルタイムアウトでも解けない。サーバ側は待ち受け全体を止められる
+    // ぶん目立つが、待たされること自体は向きに関係ない。
+    let exchange = tokio::time::timeout(SETTINGS_DEADLINE, read_peer_settings(connection))
+        .await
+        .map_err(|_| Error::Http3(Http3ErrorCode::MissingSettings))??;
 
     let dispatcher = Dispatcher::new();
     dispatcher.adopt(exchange.control, exchange.early);

@@ -46,13 +46,16 @@ const AUTHORITY: &str = "127.0.0.1:4433";
 /// 受け入れる経路。これ以外は 404 で断る。
 const PATH: &str = "/echo";
 
-/// 接続を許すオリジンの接頭辞。
+/// 接続を許すオリジン。ポートを除いた形で**完全一致**させる。
 ///
 /// **照合しないと任意のページから繋がれる。** WebTransport にプリフライトは無く、
 /// 同一オリジンポリシーも掛からないので、悪意あるページが利用者のブラウザを
-/// 踏み台にできる。ここは Next.js の開発サーバが名乗る形に合わせてある。
-/// ポートは起動ごとに変わるので接頭辞で見る。
-const ALLOWED_ORIGINS: [&str; 2] = ["http://localhost:", "http://127.0.0.1:"];
+/// 踏み台にできる。
+///
+/// 前方一致で書かない。`"https://example.com"` を接頭辞で照合すると
+/// `https://example.com.evil.com` が通る。ここは開発サーバのポートが起動ごとに
+/// 変わるだけなので、ポートを外してから丸ごと比べる。
+const ALLOWED_ORIGINS: [&str; 2] = ["http://localhost", "http://127.0.0.1"];
 
 /// 指紋の書き出し先。Next.js の `public/` に置くと `/certificate.json` で取れる。
 ///
@@ -197,7 +200,21 @@ fn accepts_origin(origin: Option<&str>) -> bool {
     let Some(origin) = origin else {
         return false;
     };
-    ALLOWED_ORIGINS.iter().any(|allowed| origin.starts_with(allowed))
+    ALLOWED_ORIGINS.contains(&strip_port(origin))
+}
+
+/// オリジンから末尾のポートを外す。
+///
+/// オリジンの直列形は `scheme://host` か `scheme://host:port`。末尾のコロンから
+/// 後ろが数字のときだけ落とす。`http://localhost` の `//` のコロンを取り違えない。
+fn strip_port(origin: &str) -> &str {
+    let Some((head, tail)) = origin.rsplit_once(':') else {
+        return origin;
+    };
+    if tail.is_empty() || !tail.bytes().all(|digit| digit.is_ascii_digit()) {
+        return origin;
+    }
+    head
 }
 
 /// 1 つのセッションで 3 つの経路を並行にエコーする。

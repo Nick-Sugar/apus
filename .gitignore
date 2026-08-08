@@ -1,4 +1,6 @@
 /target
 Cargo.lock
+# .cargo/audit.toml は追跡する。除外の理由と外す条件がそこにある。
+!/.cargo/audit.toml
 *.pem
 *.der

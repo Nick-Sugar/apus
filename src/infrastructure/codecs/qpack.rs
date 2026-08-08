@@ -326,7 +326,19 @@ fn decode_named_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, Code
 fn decode_literal_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, CodecError> {
     let (name_len, first_byte) = decode_prefixed_integer(reader, 3)?;
     let name = read_literal(reader, name_len, first_byte & 0b0000_1000 != 0)?;
+    if !accepts_field_name(name.as_ref()) {
+        return Err(CodecError::MalformedField);
+    }
     Ok(FieldLine { name, value: decode_string(reader)? })
+}
+
+/// フィールド名として通してよいバイトだけかを確かめる。
+///
+/// RFC 9114 §4.2.2 は大文字を含む名前を不正なメッセージとして扱うことを求める。
+/// 制御文字も通さない。ここで弾くのは、[`FieldLine`] を直接使う利用者にも
+/// 効かせるため。拡張 CONNECT の読み手はさらに上の層でも確かめている。
+fn accepts_field_name(name: &[u8]) -> bool {
+    name.iter().all(|byte| !byte.is_ascii_uppercase() && *byte >= 0x20 && *byte != 0x7f)
 }
 
 /// フィールドセクション全体を順に取り出す走査子。

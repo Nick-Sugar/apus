@@ -69,7 +69,7 @@ pub fn decode_capsule<'a>(reader: &mut Reader<'a>) -> Result<Capsule<'a>, CodecE
 }
 
 /// CLOSE_WEBTRANSPORT_SESSION の値部分を読む。
-fn decode_close_session(value: &[u8]) -> Result<CloseSession<'_>, CodecError> {
+pub fn decode_close_session(value: &[u8]) -> Result<CloseSession<'_>, CodecError> {
     let mut reader = Reader::new(value);
     let error_code = reader.read_u32()?;
     let reason_bytes = reader.peek_remaining();

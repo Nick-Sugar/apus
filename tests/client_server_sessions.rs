@@ -112,7 +112,12 @@ impl Pair {
     /// サーバ側で次の CONNECT を受け取る。
     async fn accept_request(&self) -> IncomingSession {
         let connection = self.accept_connection().await;
-        tokio::time::timeout(DEADLINE, async move { connection.accept_session().await })
+        self.accept_on(&connection).await
+    }
+
+    /// 既にある接続の上で次の CONNECT を受け取る。
+    async fn accept_on(&self, connection: &WebTransportConnection) -> IncomingSession {
+        tokio::time::timeout(DEADLINE, connection.accept_session())
             .await
             .expect("a request arrives within the deadline")
             .expect("the request is a valid extended CONNECT")
@@ -659,6 +664,133 @@ async fn reflects_the_peer_close_without_being_asked() {
     let _ = tokio::time::timeout(TEARDOWN_DEADLINE, server_session.read_datagram()).await;
     assert!(!server_session.is_ready(), "a closed session must not look usable");
     assert_eq!(server_session.to_close_info().expect("closed").code, 3);
+}
+
+/// GOAWAY が相手へ届くまで待つ。制御ストリームを読むのは駆動役なので即時ではない。
+async fn wait_for_goaway(connection: &WebTransportConnection) -> u64 {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            if let Some(identifier) = connection.peek_goaway() {
+                return identifier;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the goaway arrives within the deadline")
+}
+
+#[tokio::test]
+async fn stops_the_peer_from_opening_sessions_after_goaway() {
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let server_connection = server_session.peek_connection().clone();
+    let client_connection = client_session.peek_connection().clone();
+
+    // GOAWAY の前なら、同じ接続にもう 1 本開ける。
+    let extra = client_connection.open_session("/echo", None);
+    let accepting = async {
+        pair.accept_on(&server_connection).await.accept().await.expect("can accept")
+    };
+    let (extra, _accepted) = tokio::join!(extra, accepting);
+    let extra = extra.expect("a second session fits before the goaway");
+
+    server_connection.send_goaway().await.expect("can send a goaway");
+    let identifier = wait_for_goaway(&client_connection).await;
+
+    // ワイヤに出るのは最大値。実ストリームの ID を名指しすると、WebTransport では
+    // 相手のデータ用ストリームを踏む。
+    assert_eq!(identifier, rustport::presentation::connections::SERVER_GOAWAY_IDENTIFIER);
+
+    let refused = client_connection.open_session("/echo", None).await;
+    assert!(
+        matches!(refused, Err(Error::Closed)),
+        "opening after a goaway must be refused locally, got {refused:?}"
+    );
+
+    // 既にあるセッションは巻き添えにしない。
+    assert!(client_session.is_ready());
+    assert!(extra.is_ready());
+}
+
+#[tokio::test]
+async fn never_raises_the_goaway_identifier() {
+    // RFC 9114 §5.2。増やすのは H3_ID_ERROR にあたる違反で、相手は接続ごと
+    // 落としてよい。要求を受け取り続けても増えないこと。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let server_connection = server_session.peek_connection().clone();
+
+    server_connection.send_goaway().await.expect("can send");
+    let first = server_connection.peek_goaway_sent().expect("an identifier was sent");
+
+    server_connection.send_goaway().await.expect("can send twice");
+    let second = server_connection.peek_goaway_sent().expect("an identifier was sent");
+
+    assert!(second <= first, "{second} must not exceed the earlier {first}");
+    drop(client_session);
+}
+
+#[tokio::test]
+async fn sends_a_push_identifier_of_zero_from_the_client() {
+    // クライアントが通知するのはプッシュ ID。本クレートはプッシュを扱わないので
+    // 「1 つも受け取らない」を意味する 0 になる。要求 ID を出してはならない。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let client_connection = client_session.peek_connection().clone();
+    let server_connection = server_session.peek_connection().clone();
+
+    client_connection.send_goaway().await.expect("can send");
+    assert_eq!(client_connection.peek_goaway_sent(), Some(0));
+    assert_eq!(wait_for_goaway(&server_connection).await, 0);
+}
+
+#[tokio::test]
+async fn passes_a_drain_notice_without_ending_the_session() {
+    // 予告は「そろそろ終わらせてくれ」であって終了ではない。受け取った側は
+    // そのまま通信できなければならない。読み切ってから解くと、この時点では
+    // 何も分からない。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    assert!(!client_session.is_draining());
+
+    server_session.send_drain().await.expect("can send a drain notice");
+    tokio::time::timeout(TEARDOWN_DEADLINE, client_session.wait_draining())
+        .await
+        .expect("the notice arrives within the deadline")
+        .expect("the session is still open");
+
+    assert!(client_session.is_draining());
+    assert!(client_session.is_ready(), "a drain notice must not end the session");
+
+    // 予告のあとも通る。
+    client_session.send_datagram(b"still here").expect("can send");
+    let received = tokio::time::timeout(DEADLINE, server_session.read_datagram())
+        .await
+        .expect("arrives within the deadline")
+        .expect("valid datagram");
+    assert_eq!(received, b"still here");
+}
+
+#[tokio::test]
+async fn ends_the_session_only_on_the_close_capsule() {
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    server_session.send_drain().await.expect("can send a drain notice");
+    tokio::time::timeout(TEARDOWN_DEADLINE, client_session.wait_draining())
+        .await
+        .expect("the notice arrives")
+        .expect("still open");
+    assert!(client_session.to_close_info().is_none(), "a drain is not a close");
+
+    server_session.close(5, "after draining").await.expect("can close");
+    let info = tokio::time::timeout(DEADLINE, client_session.wait_closed())
+        .await
+        .expect("arrives within the deadline")
+        .expect("valid capsule");
+    assert_eq!(info.code, 5, "the close after a drain must still be read");
+    assert_eq!(info.to_reason(), "after draining");
 }
 
 #[tokio::test]

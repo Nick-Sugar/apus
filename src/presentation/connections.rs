@@ -21,10 +21,12 @@ use crate::infrastructure::http3::connect_requests::{
 use crate::infrastructure::http3::control_streams::{open_control_stream, read_peer_settings};
 use crate::infrastructure::http3::dispatchers::{BidirectionalStream, Dispatcher, drive};
 use crate::presentation::sessions::Session;
+use crate::infrastructure::codecs::buffers::Writer;
+use crate::infrastructure::codecs::http3_frames::{Http3Frame, encode_http3_frame};
 use core::time::Duration;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 /// HTTP/3 が確立した 1 本の接続。
@@ -44,8 +46,8 @@ struct ConnectionState {
     dispatcher: Dispatcher,
     capabilities: PeerCapabilities,
     /// 自分の制御ストリーム。閉じると相手が接続を落とすので保持し続ける。
-    #[allow(dead_code)]
-    control: Mutex<quinn::SendStream>,
+    /// GOAWAY もここへ書く。
+    control: AsyncMutex<quinn::SendStream>,
     /// 拡張 CONNECT を運ぶ双方向ストリームの受け口。サーバ側だけが用意する。
     requests: Option<AsyncMutex<mpsc::UnboundedReceiver<BidirectionalStream>>>,
     /// クライアント側で CONNECT に載せる `:authority`。
@@ -54,7 +56,22 @@ struct ConnectionState {
     max_sessions: u64,
     /// まだ受け入れも拒否もされていない要求の数。
     reserved: Arc<AtomicUsize>,
+    /// GOAWAY で拒否を宣言することになる最小の要求識別子。
+    ///
+    /// 受け取った CONNECT ストリーム ID の「次」を保つ。RFC 9114 §5.2 では
+    /// **通知した識別子以上**が拒否対象なので、いま処理中のものを含めないために
+    /// 1 つ先を指す必要がある。何も受け取っていなければ 0。
+    next_rejected: AtomicU64,
+    /// GOAWAY で通知済みの識別子。まだなら [`NOT_SENT`]。
+    goaway_sent: AtomicU64,
+    /// これ以上の要求 ID は断る、という境目。GOAWAY を出すまでは [`NOT_SENT`]。
+    refuse_from: AtomicU64,
 }
+
+/// GOAWAY をまだ送っていないことを表す番兵。
+///
+/// 識別子は 62 ビットに収まるので、この値と衝突しない。
+const NOT_SENT: u64 = u64::MAX;
 
 /// 受け入れ待ちの 1 枠。落ちた時点で数が戻る。
 #[derive(Debug)]
@@ -64,6 +81,18 @@ impl Drop for ReservedSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// GOAWAY より後に来た要求を打ち切る。
+///
+/// 応答は書かない。RFC 9114 §5.2 は「明示的に取り消す」ことを求めており、
+/// `H3_REQUEST_REJECTED` で流すと、クライアントは別の接続で試し直してよいと
+/// 分かる。応答を書くと「処理した」ことになってしまう。
+fn cancel_request(send: &mut quinn::SendStream, receive: &mut quinn::RecvStream) {
+    let code = quinn::VarInt::from_u64(Http3ErrorCode::RequestRejected.to_u64())
+        .unwrap_or(quinn::VarInt::from_u32(0));
+    let _ = send.reset(code);
+    let _ = receive.stop(code);
 }
 
 /// 1 本の要求ストリームだけを断る。接続には触れない。
@@ -107,6 +136,35 @@ const BAD_REQUEST_STATUS: u16 = 400;
 /// HEADERS のフレーム型だけ書いて黙る相手に、その接続の受け入れを止めさせない。
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
+/// GOAWAY フレームを組み立てる作業バッファの大きさ。
+const GOAWAY_BUFFER_LEN: usize = 16;
+
+/// サーバが段階的終了で通知する識別子 (RFC 9114 §5.2 が勧める最大値)。
+///
+/// 素直に考えると「最後に受け取った要求の 1 つ先」を出したくなる。通知した値
+/// **以上**が拒否対象なので、そうすれば処理中のものを巻き込まずに済む。
+///
+/// **WebTransport ではそれが相手のデータ用ストリームを踏む。** クライアント開始の
+/// 双方向ストリームは、拡張 CONNECT にもセッションのデータにも使われ、ID 空間を
+/// 共有している。次に使う予定の ID を名指しすると、相手はデータ用にその ID を
+/// 取れなくなる。実測 (Chromium 141) では、GOAWAY を受けた直後に双方向ストリームを
+/// 開こうとして接続ごと落ちた。
+///
+/// 最大値ならどの実ストリームとも衝突しない。「新しく開くな」は識別子の大小では
+/// なく GOAWAY を受け取ったこと自体が伝える (draft-ietf-webtrans-http3 §5)。
+pub const SERVER_GOAWAY_IDENTIFIER: u64 = (1 << 62) - 4;
+
+/// クライアントが段階的終了で通知する識別子。
+///
+/// クライアントが出すのはプッシュ ID。本クレートはサーバプッシュを扱わないので、
+/// 「1 つも受け取らない」を意味する 0 が正しい。要求 ID を出してはならない。
+pub const CLIENT_GOAWAY_IDENTIFIER: u64 = 0;
+
+// 通知する識別子は可変長整数に収まらなければならない (RFC 9000 §16)。
+const _: () = assert!(SERVER_GOAWAY_IDENTIFIER < (1 << 62));
+// クライアント開始の双方向ストリーム ID は 4 の倍数 (RFC 9000 §2.1)。
+const _: () = assert!(SERVER_GOAWAY_IDENTIFIER % 4 == 0);
+
 impl WebTransportConnection {
     /// クライアントとして HTTP/3 を確立する。
     pub async fn establish_as_client(
@@ -122,11 +180,14 @@ impl WebTransportConnection {
                 connection,
                 dispatcher,
                 capabilities,
-                control: Mutex::new(control),
+                control: AsyncMutex::new(control),
                 requests: None,
                 authority: Some(authority.to_string()),
                 max_sessions,
                 reserved: Arc::new(AtomicUsize::new(0)),
+                next_rejected: AtomicU64::new(0),
+                goaway_sent: AtomicU64::new(NOT_SENT),
+                refuse_from: AtomicU64::new(NOT_SENT),
             }),
         })
     }
@@ -147,11 +208,14 @@ impl WebTransportConnection {
                 connection,
                 dispatcher,
                 capabilities,
-                control: Mutex::new(control),
+                control: AsyncMutex::new(control),
                 requests: Some(AsyncMutex::new(requests)),
                 authority: None,
                 max_sessions,
                 reserved: Arc::new(AtomicUsize::new(0)),
+                next_rejected: AtomicU64::new(0),
+                goaway_sent: AtomicU64::new(NOT_SENT),
+                refuse_from: AtomicU64::new(NOT_SENT),
             }),
         })
     }
@@ -231,7 +295,11 @@ impl WebTransportConnection {
     /// 受信キューを確保するので、相手に確保量を決めさせることになる。
     pub async fn accept_session(&self) -> Result<IncomingSession> {
         loop {
-            let (send, receive) = self.receive_request_stream().await?;
+            let (mut send, mut receive) = self.receive_request_stream().await?;
+            if self.refuses_after_goaway(send.id().into()) {
+                cancel_request(&mut send, &mut receive);
+                continue;
+            }
             let Some((request, mut send, receive)) = self.qualify_request(send, receive).await
             else {
                 continue;
@@ -260,8 +328,76 @@ impl WebTransportConnection {
             .requests
             .as_ref()
             .ok_or(Error::Http3(Http3ErrorCode::GeneralProtocolError))?;
-        let mut guard = requests.lock().await;
-        guard.recv().await.ok_or(Error::Closed)
+        let stream = {
+            let mut guard = requests.lock().await;
+            guard.recv().await.ok_or(Error::Closed)?
+        };
+        // GOAWAY で「ここから先は断る」と言える位置を進めておく。いま受け取った
+        // ものは処理するので、指すのは 1 つ先。
+        let identifier: u64 = stream.0.id().into();
+        self.inner.next_rejected.fetch_max(identifier + 4, Ordering::Relaxed);
+        Ok(stream)
+    }
+
+    /// 段階的終了を告げる (RFC 9114 §5.2)。
+    ///
+    /// 以後、相手が新しく開いたセッションは受け付けない。**既にあるセッションは
+    /// そのまま続き、QUIC 接続も閉じない。** いつ閉じるかは呼び出し側が決める。
+    ///
+    /// 何度呼んでもよい。通知する識別子は決して増えない。増やすのは
+    /// `H3_ID_ERROR` にあたる違反で、相手は接続ごと落としてよい。
+    ///
+    /// サーバが通知するのはクライアント開始の双方向ストリーム ID。クライアントが
+    /// 通知するのはプッシュ ID で、本クレートはプッシュを扱わないので常に 0
+    /// (「1 つも受け取らない」) になる。
+    pub async fn send_goaway(&self) -> Result<()> {
+        let identifier = if self.inner.requests.is_some() {
+            SERVER_GOAWAY_IDENTIFIER
+        } else {
+            CLIENT_GOAWAY_IDENTIFIER
+        };
+        self.draw_the_line();
+        // 先に記録する。書き込みが途中で失敗しても、以後の判定が揺れないように。
+        self.inner.goaway_sent.store(identifier, Ordering::Relaxed);
+
+        let mut buffer = [0u8; GOAWAY_BUFFER_LEN];
+        let mut writer = Writer::new(&mut buffer);
+        encode_http3_frame(&Http3Frame::GoAway { identifier }, &mut writer)?;
+        let written = writer.to_position();
+
+        let mut control = self.inner.control.lock().await;
+        control.write_all(&buffer[..written]).await?;
+        Ok(())
+    }
+
+    /// ここから先の要求は受けない、という線を引く。
+    ///
+    /// 線は要求 ID で持つ。ワイヤに出す識別子とは別。相手には最大値を通知する
+    /// ([`SERVER_GOAWAY_IDENTIFIER`] の説明を参照) が、こちらが実際に断る境目は
+    /// 「GOAWAY を出した時点で受け取っていた要求の 1 つ先」になる。
+    ///
+    /// 線は一度引いたら動かさない。後から来た要求で緩めると、断ると言った相手を
+    /// 受け入れてしまう。
+    fn draw_the_line(&self) {
+        let proposed = self.inner.next_rejected.load(Ordering::Relaxed);
+        let existing = self.inner.refuse_from.load(Ordering::Relaxed);
+        self.inner.refuse_from.store(proposed.min(existing), Ordering::Relaxed);
+    }
+
+    /// 自分が通知した GOAWAY の識別子を返す。まだなら [`None`]。
+    pub fn peek_goaway_sent(&self) -> Option<u64> {
+        match self.inner.goaway_sent.load(Ordering::Relaxed) {
+            NOT_SENT => None,
+            identifier => Some(identifier),
+        }
+    }
+
+    /// GOAWAY の後に来た要求かを判定する。
+    ///
+    /// 断るときは応答を書かず `H3_REQUEST_REJECTED` で流す。処理していない以上、
+    /// 相手は別の接続で試し直してよい (RFC 9114 §5.2)。
+    fn refuses_after_goaway(&self, identifier: u64) -> bool {
+        identifier >= self.inner.refuse_from.load(Ordering::Relaxed)
     }
 
     /// 要求を読み、WebTransport の拡張 CONNECT か確かめる。

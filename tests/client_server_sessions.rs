@@ -559,6 +559,46 @@ async fn refuses_to_exceed_the_session_limit_the_peer_advertised() {
     );
 }
 
+/// 相手が去ったあとの待ちに許す時間。
+///
+/// 通れば即座に終わる。長く取ると、終わらない不具合が「遅い試験」に見える。
+const TEARDOWN_DEADLINE: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn ends_the_receive_paths_when_the_peer_closes_the_session() {
+    // 応用側が書く受信ループは `while let Ok(..) = session.read_datagram()`。
+    // 相手が閉じてもこれが終わらないと、セッションごとにタスクが残り続ける。
+    let pair = Pair::start();
+    let (mut client_session, server_session) = establish(&pair).await;
+
+    client_session.close(9, "goodbye").await.expect("can close");
+
+    let outcome = tokio::time::timeout(TEARDOWN_DEADLINE, server_session.read_datagram()).await;
+    assert!(outcome.is_ok(), "read_datagram must not wait forever once the session is closed");
+    assert!(outcome.expect("did not hang").is_err(), "the closed session must not yield data");
+
+    // 台帳からも外れていること。残ると、通知した上限がやがて埋まって
+    // 新しいセッションを一切受けられなくなる。ハンドルはまだ生きている。
+    assert_eq!(
+        server_session.peek_connection().count_sessions(),
+        0,
+        "a closed session must leave the ledger even while its handle lives"
+    );
+}
+
+#[tokio::test]
+async fn ends_the_receive_paths_when_the_peer_disappears() {
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    // クライアント側の最後のハンドル。落とせば接続ごと畳まれる。
+    drop(client_session);
+
+    let outcome = tokio::time::timeout(TEARDOWN_DEADLINE, server_session.read_datagram()).await;
+    assert!(outcome.is_ok(), "read_datagram must not wait forever once the peer is gone");
+    assert!(outcome.expect("did not hang").is_err());
+}
+
 #[tokio::test]
 async fn reports_the_close_capsule_to_the_other_end() {
     let pair = Pair::start();

@@ -48,7 +48,26 @@ struct ConnectionState {
     requests: Option<AsyncMutex<mpsc::UnboundedReceiver<BidirectionalStream>>>,
     /// クライアント側で CONNECT に載せる `:authority`。
     authority: Option<String>,
+    /// SETTINGS で相手に通知した、自分が受け入れるセッション数の上限。
+    max_sessions: u64,
 }
+
+impl Drop for ConnectionState {
+    /// 最後のハンドルが落ちたら QUIC 接続を閉じる。
+    ///
+    /// 受信を回す駆動役が接続の複製を握っているので、黙って落とすだけでは閉じない。
+    /// 生存確認を有効にしているぶんアイドルタイムアウトも効かず、誰も使わない接続と
+    /// タスクが残り続ける。quinn の「最後のハンドルで閉じる」に合わせて明示的に閉じる。
+    fn drop(&mut self) {
+        self.connection.close(0u32.into(), b"");
+    }
+}
+
+/// 自分の上限を超えた要求へ返す状態コード。
+///
+/// 429 は「いまは多すぎる」であって「その経路が無い」ではない。1 本閉じれば
+/// 通るので、後で試し直せることが相手に伝わる。
+const SESSION_LIMIT_STATUS: u16 = 429;
 
 impl WebTransportConnection {
     /// クライアントとして HTTP/3 を確立する。
@@ -68,6 +87,7 @@ impl WebTransportConnection {
                 control: Mutex::new(control),
                 requests: None,
                 authority: Some(authority.to_string()),
+                max_sessions,
             }),
         })
     }
@@ -91,6 +111,7 @@ impl WebTransportConnection {
                 control: Mutex::new(control),
                 requests: Some(AsyncMutex::new(requests)),
                 authority: None,
+                max_sessions,
             }),
         })
     }
@@ -164,7 +185,23 @@ impl WebTransportConnection {
     /// サーバとして次の拡張 CONNECT を受け取る。
     ///
     /// 同じ接続の上で何度でも呼べる。接続が閉じられたら [`Error::Closed`]。
+    ///
+    /// **自分が通知した上限を超える要求はここで断る。** 応用側には渡さない。
+    /// 通知した数を守らないなら通知する意味がないうえ、セッションごとに
+    /// 受信キューを確保するので、相手に確保量を決めさせることになる。
     pub async fn accept_session(&self) -> Result<IncomingSession> {
+        loop {
+            let incoming = self.receive_session_request().await?;
+            if self.count_sessions() < self.to_session_limit() {
+                return Ok(incoming);
+            }
+            // 断っても接続は残す。1 本閉じれば次は受けられる。
+            let _ = incoming.reject(SESSION_LIMIT_STATUS).await;
+        }
+    }
+
+    /// 拡張 CONNECT を 1 つ読み、WebTransport のものか確かめる。
+    async fn receive_session_request(&self) -> Result<IncomingSession> {
         let requests = self
             .inner
             .requests
@@ -182,6 +219,11 @@ impl WebTransportConnection {
             connect_send: send,
             connect_recv: receive,
         })
+    }
+
+    /// 自分が相手に通知したセッション数の上限を返す。
+    fn to_session_limit(&self) -> usize {
+        usize::try_from(self.inner.max_sessions).unwrap_or(usize::MAX)
     }
 
     /// 内側の quinn 接続を借用する。
@@ -280,10 +322,14 @@ impl IncomingSession {
     ///
     /// `status` は 4xx か 5xx。CONNECT ストリームは応答を書いてから閉じるが、
     /// QUIC 接続は開いたままにする。同じ接続で別のセッションを受けられる。
-    pub async fn reject(mut self, status: u16) -> Result<()> {
+    ///
+    /// **接続を戻り値で返すのは、それが最後のハンドルでありうるため。** 捨てると
+    /// その場で QUIC 接続が閉じ、クライアントは応答を読む前に通信障害を見る。
+    /// 拒否したことすら伝わらない。同じ接続を使い続けるなら受け取ること。
+    pub async fn reject(mut self, status: u16) -> Result<WebTransportConnection> {
         write_connect_response(&mut self.connect_send, status).await?;
         self.connect_send.finish()?;
-        Ok(())
+        Ok(self.connection)
     }
 
     /// 拒否したうえで QUIC 接続も閉じる。
@@ -295,7 +341,7 @@ impl IncomingSession {
             b"connect rejected",
         );
         connection.inner.connection.closed().await;
-        outcome
+        outcome.map(drop)
     }
 }
 

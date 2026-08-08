@@ -57,9 +57,14 @@ const VALIDITY_DAYS: i64 = 13;
 
 /// 1 本のストリームから読み切る上限。
 ///
-/// 相手が長さを決める確保なので上限が要る。エコーの折り返しに使うだけなので
-/// 64 KiB あれば足りる。
-const MAX_STREAM_LEN: usize = 64 * 1024;
+/// 相手が長さを決める確保なので上限が要る。サンプルは 1 MiB の往復まで試すので、
+/// その 4 倍を取ってある。
+const MAX_STREAM_LEN: usize = 4 * 1024 * 1024;
+
+/// サーバから開くストリームに載せる挨拶。
+///
+/// エコーだけでは、こちらから双方向ストリームを開く経路が 1 度も動かない。
+const GREETING: &[u8] = b"hello from the server";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -176,11 +181,27 @@ async fn route_request(incoming: IncomingSession) {
 /// 3 つを別のタスクにできるのは、受信口の錠が経路ごとに分かれているため。
 /// 1 つにまとまっていると、データグラム待ちがストリームの受け取りを止める。
 async fn serve_session(session: Arc<Session>) {
+    drop(tokio::spawn(greet_over_a_new_stream(Arc::clone(&session))));
     let datagrams = tokio::spawn(echo_datagrams(Arc::clone(&session)));
     let bidirectional = tokio::spawn(echo_bidirectional_streams(Arc::clone(&session)));
     let unidirectional = tokio::spawn(echo_unidirectional_streams(session));
     let _ = tokio::join!(datagrams, bidirectional, unidirectional);
     println!("session ended");
+}
+
+/// セッションが立った直後に、サーバ側から双方向ストリームを 1 本開く。
+///
+/// ブラウザの `incomingBidirectionalStreams` に流れる。折り返すだけでは
+/// この向きが動かないので、挨拶を 1 本送って確かめられるようにする。
+async fn greet_over_a_new_stream(session: Arc<Session>) {
+    let Ok((mut send, mut receive)) = session.open_bi().await else {
+        return;
+    };
+    if send.write_all(GREETING).await.is_ok() {
+        let _ = send.finish();
+    }
+    // 受信側を先に落とすと STOP_SENDING が飛ぶ。相手が閉じるまで持つ。
+    let _ = receive.read_to_end(MAX_STREAM_LEN).await;
 }
 
 /// データグラムをそのまま返す。

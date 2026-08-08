@@ -6,17 +6,25 @@
 use crate::domain::errors::CodecError;
 use crate::infrastructure::codecs::buffers::{Reader, Writer};
 
-/// カプセル型 (RFC 9297 と draft-ietf-webtrans-http3 §5)。
+/// カプセル型 (RFC 9297 と draft-ietf-webtrans-http3-16 §6)。
 pub mod capsule_types {
     /// HTTP Datagram をストリーム上で運ぶ (RFC 9297 §3.5)。
     pub const DATAGRAM: u64 = 0x00;
     /// WebTransport セッションの終了通知。
+    ///
+    /// draft-ietf-webtrans-http3-16 §6 での名前は `WT_CLOSE_SESSION`。値は同じ。
+    /// ここの名前は前の版のもので、改名だけのために公開名を変えていない。
     pub const CLOSE_WEBTRANSPORT_SESSION: u64 = 0x2843;
     /// WebTransport セッションの終了予告。
+    ///
+    /// draft-ietf-webtrans-http3-16 §6 での名前は `WT_DRAIN_SESSION`。値は同じ。
     pub const DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae;
 }
 
-/// 終了理由の最大長 (draft-ietf-webtrans-http3 §5)。
+/// 終了理由の最大長 (draft-ietf-webtrans-http3-16 §6)。
+///
+/// 同節は「1024 バイトを超えるか UTF-8 として不正なら、受け手は
+/// `H3_MESSAGE_ERROR` でストリームをリセットしなければならない」と述べる。
 pub const MAX_CLOSE_REASON_LEN: usize = 1024;
 
 /// セッション終了カプセルの中身。

@@ -20,7 +20,7 @@
 //! | RFC 9204 | QPACK (静的テーブルのみ) |
 //! | RFC 9220 | HTTP/3 の拡張 CONNECT |
 //! | RFC 9297 | HTTP Datagrams と Capsule Protocol |
-//! | draft-ietf-webtrans-http3 | WebTransport over HTTP/3 |
+//! | draft-ietf-webtrans-http3-16 | WebTransport over HTTP/3 (Internet-Draft) |
 //! | W3C WebTransport | ブラウザ API のセマンティクス |
 //!
 //! ## レイヤ構成 (DDD)

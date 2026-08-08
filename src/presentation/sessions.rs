@@ -9,7 +9,7 @@
 //! # CONNECT ストリーム
 //!
 //! セッションは拡張 CONNECT を運んだ双方向ストリームに紐づく。そのストリームが
-//! 閉じるとセッションも終わる (draft-ietf-webtrans-http3 §5)。終了カプセルもここへ書く。
+//! 閉じるとセッションも終わる (draft-ietf-webtrans-http3-16 §6)。終了カプセルもここへ書く。
 //! 使わなくても開いたまま抱えるのはそのため。
 
 use crate::application::use_cases::send_datagrams::{measure_capacity, write_datagram_payload};
@@ -282,7 +282,7 @@ impl Session {
     /// セッションを閉じる。
     ///
     /// CLOSE_WEBTRANSPORT_SESSION カプセルを CONNECT ストリームへ書いてから
-    /// FIN を立てる (draft-ietf-webtrans-http3 §5)。QUIC 接続そのものは閉じないので、
+    /// FIN を立てる (draft-ietf-webtrans-http3-16 §6)。QUIC 接続そのものは閉じないので、
     /// 同じ接続の他のセッションは生き続ける。
     ///
     /// 何度呼んでも、また同時に呼んでも、カプセルは 1 度しか出ない。
@@ -332,16 +332,22 @@ impl Session {
         Ok(())
     }
 
-    /// このセッションを畳む予告を送る (draft-ietf-webtrans-http3 §5)。
+    /// このセッションだけを畳む予告を送る (draft-ietf-webtrans-http3-16 §4.7)。
     ///
-    /// 送っても受け取ってもセッションはそのまま使える。「そろそろ終わらせてくれ」と
-    /// 伝えるだけで、閉じるのは [`Session::close`]。
+    /// 効くのはこの 1 本だけで、同じ接続の他のセッションには何も起きない。
+    /// 送っても受け取っても、同 §4.7 は「そのセッションを使い続けてよい。新しい
+    /// WebTransport ストリームを開いてよいし、新しいデータグラムを送ってよい」と
+    /// している。いずれも MAY で、続けることも止めることも許される。閉じるのは
+    /// [`Session::close`]。
     ///
-    /// **ブラウザ相手にはこちらを使う。** 接続全体を畳む
-    /// [`WebTransportConnection::send_goaway`] は仕様上「新しいセッションを開くな」
-    /// でしかないが、実測 (Chromium 141) では受け取った時点でクライアントが
-    /// 双方向ストリームを開けなくなり、既存のセッションごと落ちた。1 本だけ
-    /// 畳みたいなら予告のほうが安全で、draft も同じ使い分けを勧めている。
+    /// **1 本だけ畳むならこちら。** 接続全体を畳む
+    /// [`WebTransportConnection::send_goaway`] は他のセッションにも影響する。
+    /// 加えて、GOAWAY の後に既存セッションを使い続けるかは相手の裁量 (MAY) で、
+    /// 実測した Chromium 141 は使い続けずセッションを終了した。1 本だけ畳むつもりで
+    /// GOAWAY を使うと、相手次第で結果が変わる。
+    ///
+    /// [`WebTransportConnection::send_goaway`]:
+    ///     crate::presentation::connections::WebTransportConnection::send_goaway
     pub async fn send_drain(&self) -> Result<()> {
         let mut buffer = [0u8; DRAIN_CAPSULE_LEN];
         let mut writer = Writer::new(&mut buffer);
@@ -355,8 +361,9 @@ impl Session {
 
     /// 相手が終了を予告しているかを返す。
     ///
-    /// 立っていても通信はできる。新しいストリームを開くのをやめ、手持ちを
-    /// 片付けてから閉じるのが行儀のよい応じ方。
+    /// 立っていても通信はできる。draft-ietf-webtrans-http3-16 §4.7 は予告の後も
+    /// ストリームを開いてよい・データグラムを送ってよいとしている (MAY)。
+    /// 新しいものを増やすのをやめ、手持ちを片付けてから閉じるのが行儀のよい応じ方。
     pub fn is_draining(&self) -> bool {
         *self.draining.borrow()
     }
@@ -401,7 +408,7 @@ impl Drop for Session {
 /// CONNECT ストリームを見張り、終わったらセッションを畳む。
 ///
 /// このストリームが閉じることがセッションの終わり
-/// (draft-ietf-webtrans-http3 §5)。誰も読んでいないと、相手が閉じても受信側は
+/// (draft-ietf-webtrans-http3-16 §6)。誰も読んでいないと、相手が閉じても受信側は
 /// 待ち続ける。応用が [`Session::wait_closed`] を呼ぶかどうかに関わらず畳めるよう、
 /// ここで見張る。呼ばないほうが普通で、`Arc<Session>` を並行に使う書き方では
 /// そもそも呼べない。
@@ -440,28 +447,42 @@ async fn read_until_closed(
         let Ok(capsule_type) = read_var_int(connect_recv).await else {
             return CloseInfo::default();
         };
-        let Ok(value) = read_capsule_value(connect_recv).await else {
+        let Ok(length) = read_var_int(connect_recv).await else {
             return CloseInfo::default();
         };
         match capsule_type {
             capsule_types::CLOSE_WEBTRANSPORT_SESSION => {
+                let Ok(value) = read_close_capsule_value(connect_recv, length).await else {
+                    return CloseInfo::default();
+                };
                 return read_close_value(&value).unwrap_or_default();
             }
             capsule_types::DRAIN_WEBTRANSPORT_SESSION => {
+                // 値は空と決まっている (draft-ietf-webtrans-http3-16 §4.7)。
+                if length != 0 || discard_capsule_value(connect_recv, length).await.is_err() {
+                    return CloseInfo::default();
+                }
                 let _ = draining.send(true);
             }
-            // 知らないカプセルは読み飛ばす (RFC 9297 §3.2)。
-            _ => {}
+            _ => {
+                if discard_capsule_value(connect_recv, length).await.is_err() {
+                    return CloseInfo::default();
+                }
+            }
         }
     }
 }
 
-/// カプセルの値を長さぶん読む。
+/// 終了カプセルの値を読む。
 ///
-/// 上限は終了カプセルに合わせる。CONNECT ストリームに来るのは終了関係だけで、
-/// それ以上を申告する相手に付き合う理由がない。
-async fn read_capsule_value(connect_recv: &mut quinn::RecvStream) -> Result<Vec<u8>> {
-    let length = read_var_int(connect_recv).await?;
+/// これだけは 1 つのまとまりとして解くので溜める。RFC 9297 §3.2 は値を丸ごと
+/// 溜めるのを避けるよう勧めるが、それはフロー制御の窓を食い潰して行き詰まる
+/// 恐れがあるため。上限は 4 KiB で、どのフロー制御の窓よりはるかに小さい。
+/// 申告がそれを超えるなら終了カプセルとして不正なので、そこで打ち切る。
+async fn read_close_capsule_value(
+    connect_recv: &mut quinn::RecvStream,
+    length: u64,
+) -> Result<Vec<u8>> {
     let length = usize::try_from(length).map_err(|_| Error::Closed)?;
     if length > MAX_CLOSE_CAPSULE_LEN {
         return Err(Error::Closed);
@@ -469,6 +490,24 @@ async fn read_capsule_value(connect_recv: &mut quinn::RecvStream) -> Result<Vec<
     let mut value = vec![0u8; length];
     connect_recv.read_exact(&mut value).await?;
     Ok(value)
+}
+
+/// 値を長さぶん読み捨てる。確保はしない。
+///
+/// RFC 9297 §3.2 は、知らない型のカプセルを「黙って捨て、**読み飛ばして次の
+/// カプセルを解く**」ことを MUST として求める。長さが大きいことを理由に打ち切ると
+/// 次が読めなくなるので、要求に反する。読み進めるだけならメモリは一定で済むので、
+/// 上限を置く理由もない。
+async fn discard_capsule_value(connect_recv: &mut quinn::RecvStream, length: u64) -> Result<()> {
+    let mut scratch = [0u8; DISCARD_CHUNK_LEN];
+    let mut remaining = length;
+    while remaining > 0 {
+        let take = usize::try_from(remaining.min(DISCARD_CHUNK_LEN as u64))
+            .unwrap_or(DISCARD_CHUNK_LEN);
+        connect_recv.read_exact(&mut scratch[..take]).await?;
+        remaining -= take as u64;
+    }
+    Ok(())
 }
 
 /// CONNECT ストリームから読み切る最大バイト数。
@@ -481,6 +520,9 @@ const MAX_CLOSE_CAPSULE_LEN: usize = 4096;
 ///
 /// 型 (4 バイトの可変長整数) と長さ 0 で 5 バイト。
 const DRAIN_CAPSULE_LEN: usize = 16;
+
+/// 知らないカプセルを読み捨てるときの 1 回ぶん。
+const DISCARD_CHUNK_LEN: usize = 1024;
 
 // 仕様上許される最長の終了理由が入らないと、正当なカプセルを読み落とす。
 const _: () = assert!(

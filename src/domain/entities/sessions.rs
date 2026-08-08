@@ -7,7 +7,7 @@ use crate::domain::errors::{Error, Http3ErrorCode, Result};
 use crate::domain::values::session_ids::SessionId;
 use crate::domain::values::stream_ids::StreamId;
 
-/// アプリケーションが指定できる終了理由の最大バイト数 (draft-ietf-webtrans-http3 §5)。
+/// アプリケーションが指定できる終了理由の最大バイト数 (draft-ietf-webtrans-http3-16 §6)。
 pub const MAX_CLOSE_REASON_LEN: usize = 1024;
 
 /// セッションの状態。
@@ -43,7 +43,7 @@ impl SessionState {
 /// プロトコルの正しさには影響しない。
 pub const INLINE_REASON_LEN: usize = 64;
 
-/// セッション終了時にアプリケーションが受け取る情報 (draft-ietf-webtrans-http3 §5)。
+/// セッション終了時にアプリケーションが受け取る情報 (draft-ietf-webtrans-http3-16 §6)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CloseInfo {
     /// アプリケーション定義の終了コード。

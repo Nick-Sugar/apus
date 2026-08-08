@@ -28,7 +28,7 @@ pub fn read_datagram_payload(payload: &[u8]) -> Result<ReceivedDatagram<'_>> {
 
 /// データグラムを分解し、宛先セッションが受け取れる状態か確かめる。
 ///
-/// 未知のセッション宛のデータグラムは破棄する (draft-ietf-webtrans-http3 §4.3)。
+/// 未知のセッション宛のデータグラムは破棄する (draft-ietf-webtrans-http3-16 §4.5)。
 /// 呼び出し側が破棄と異常を区別できるよう、破棄すべき場合は [`None`] を返す。
 pub fn receive_datagram<'a>(
     sessions: &SessionRegistry,

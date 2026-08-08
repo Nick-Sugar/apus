@@ -10,7 +10,7 @@
 //!        └─ アプリケーションデータ
 //! ```
 //!
-//! draft-ietf-webtrans-http3 §4.3 では、WebTransport はコンテキスト ID を使わず、
+//! draft-ietf-webtrans-http3-16 §4.5 では、WebTransport はコンテキスト ID を使わず、
 //! クォータストリーム ID の直後からアプリケーションデータが始まる。
 
 use crate::domain::entities::sessions::Session;

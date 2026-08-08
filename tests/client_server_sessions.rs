@@ -698,9 +698,9 @@ async fn stops_the_peer_from_opening_sessions_after_goaway() {
     server_connection.send_goaway().await.expect("can send a goaway");
     let identifier = wait_for_goaway(&client_connection).await;
 
-    // ワイヤに出るのは最大値。実ストリームの ID を名指しすると、WebTransport では
-    // 相手のデータ用ストリームを踏む。
-    assert_eq!(identifier, rustport::presentation::connections::SERVER_GOAWAY_IDENTIFIER);
+    // 1 回目は最大値。RFC 9114 §5.2 の 1 段階目で、「新しい要求を作るな」とだけ
+    // 伝える。実際に処理する範囲は 2 回目で通知する。
+    assert_eq!(identifier, rustport::presentation::connections::SERVER_GOAWAY_MAXIMUM);
 
     let refused = client_connection.open_session("/echo", None).await;
     assert!(
@@ -714,20 +714,27 @@ async fn stops_the_peer_from_opening_sessions_after_goaway() {
 }
 
 #[tokio::test]
-async fn never_raises_the_goaway_identifier() {
-    // RFC 9114 §5.2。増やすのは H3_ID_ERROR にあたる違反で、相手は接続ごと
-    // 落としてよい。要求を受け取り続けても増えないこと。
+async fn narrows_the_goaway_identifier_on_the_second_pass() {
+    // RFC 9114 §5.2 の 2 段階。1 回目は最大値で「新しい要求を作るな」とだけ伝え、
+    // 飛んでいる途中のものが届くのを待ってから、2 回目で実際の範囲を伝える。
     let pair = Pair::start();
     let (client_session, server_session) = establish(&pair).await;
     let server_connection = server_session.peek_connection().clone();
 
     server_connection.send_goaway().await.expect("can send");
     let first = server_connection.peek_goaway_sent().expect("an identifier was sent");
+    assert_eq!(first, rustport::presentation::connections::SERVER_GOAWAY_MAXIMUM);
 
     server_connection.send_goaway().await.expect("can send twice");
     let second = server_connection.peek_goaway_sent().expect("an identifier was sent");
 
-    assert!(second <= first, "{second} must not exceed the earlier {first}");
+    // 受け取った CONNECT はストリーム 0 だけ。処理した範囲を伝えるので 4。
+    assert_eq!(second, 4, "the second pass names the first request we will not process");
+    assert!(second <= first, "the identifier must never rise (H3_ID_ERROR)");
+
+    // 3 回目以降も上回らない。
+    server_connection.send_goaway().await.expect("can send again");
+    assert!(server_connection.peek_goaway_sent().expect("sent") <= second);
     drop(client_session);
 }
 

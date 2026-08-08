@@ -30,8 +30,13 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-# 結合テストのサーバに使う自己署名証明書を作る。
+# 結合テストとサンプルのサーバに使う自己署名証明書を作る。
 rcgen = "0.14"
+# rcgen の有効期間は `time` の型。ブラウザは 14 日を超える証明書を
+# `serverCertificateHashes` で受け付けないので、examples から縮める。
+time = { version = "0.3", default-features = false, features = ["std"] }
+# 証明書の SHA-256。ブラウザへ渡す指紋。quinn と rustls が既に使っている。
+ring = "0.17"
 
 [profile.release]
 opt-level = "z"

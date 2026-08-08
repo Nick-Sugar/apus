@@ -40,11 +40,17 @@ pub fn verify_web_transport_request(request: &ConnectRequest) -> Result<()> {
 
 /// クライアントが WebTransport を扱える構成かを確かめる。
 ///
-/// クライアント側の判定と非対称なのは、`WEBTRANSPORT_MAX_SESSIONS` が
-/// 「相手が受け入れる数」を意味するため。サーバから見てこの値は関係なく、
-/// 見るべきは拡張 CONNECT を有効にしているかどうか。
+/// クライアント側の判定と非対称になる。設定はどちら向きにも同じ意味を持たない。
+///
+/// - `ENABLE_CONNECT_PROTOCOL` は**サーバが出す**もの。RFC 8441 §3 は
+///   「サーバがこの設定を受け取っても何の効果もない」と述べている。
+///   クライアントに要求してはならない。**ブラウザは送ってこない。**
+/// - `WEBTRANSPORT_MAX_SESSIONS` は「自分が受け入れる数」。サーバ側から
+///   セッションを開くことはないので、クライアントの値は使い道がない。
+/// - `H3_DATAGRAM` は draft-ietf-webtrans-http3 §3.1 が両端に要求する。
+///   ここだけがサーバの見るべき値。
 pub fn verify_client_capabilities(capabilities: &PeerCapabilities) -> Result<()> {
-    if !capabilities.accepts_extended_connect {
+    if !capabilities.accepts_datagrams {
         return Err(Error::Http3(Http3ErrorCode::SettingsError));
     }
     Ok(())
@@ -107,10 +113,10 @@ mod tests {
     }
 
     #[test]
-    fn requires_the_client_to_enable_extended_connect() {
+    fn requires_the_client_to_enable_http_datagrams() {
         let disabled = PeerCapabilities {
-            accepts_extended_connect: false,
-            accepts_datagrams: true,
+            accepts_extended_connect: true,
+            accepts_datagrams: false,
             max_sessions: 1,
         };
         assert!(matches!(
@@ -120,11 +126,24 @@ mod tests {
     }
 
     #[test]
+    fn accepts_a_client_that_omits_enable_connect_protocol() {
+        // RFC 8441 §3 は「サーバがこの設定を受け取っても効果はない」と述べる。
+        // 出すのはサーバの側。ブラウザは送ってこないので、要求すると実際の
+        // ブラウザを H3_SETTINGS_ERROR で弾く。
+        let browser = PeerCapabilities {
+            accepts_extended_connect: false,
+            accepts_datagrams: true,
+            max_sessions: 1,
+        };
+        assert!(verify_client_capabilities(&browser).is_ok());
+    }
+
+    #[test]
     fn ignores_the_client_session_limit() {
         // クライアントが 0 を出していても、サーバが開くわけではないので構わない。
         let capabilities = PeerCapabilities {
-            accepts_extended_connect: true,
-            accepts_datagrams: false,
+            accepts_extended_connect: false,
+            accepts_datagrams: true,
             max_sessions: 0,
         };
         assert!(verify_client_capabilities(&capabilities).is_ok());

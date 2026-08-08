@@ -202,6 +202,9 @@ QPACK のハフマン符号にも対応済み。ブラウザが送る形 (値も
 
 複数セッションの多重化、GOAWAY、解釈しないストリームの破棄にも対応済み。
 
+**実際の Chrome から繋がる。** [sample/](sample/) の Next.js ページで、データグラム・
+双方向ストリーム・単方向ストリームの 3 経路すべてを確認している。
+
 ### 意図的に実装していないもの
 
 **QPACK の動的テーブル。** `QPACK_MAX_TABLE_CAPACITY: 0` と
@@ -255,11 +258,29 @@ cargo test
 
 **[tests/browser_shaped_requests.rs](tests/browser_shaped_requests.rs)** — **手書きの
 ブラウザ相当クライアント**を本クレートのサーバにぶつける。自前クライアントが選ばない
-符号化を投げるのが狙い。
+符号化を投げるのが狙い。SETTINGS と符号化は Chromium 141 の実測を写してある。
 
 - 値も名前もハフマン符号化した拡張 CONNECT
+- `origin` を静的テーブルの索引 90 で送る (リテラルではない)
+- 本クレートが名前を知らない静的索引を混ぜる (読み飛ばせること)
+- ブラウザが出さない設定を**出さない** (`ENABLE_CONNECT_PROTOCOL` など)
 - GREASE の SETTINGS 識別子と単方向ストリーム型
-- 本クレートが解釈しないヘッダ (`user-agent` など)
+
+### 本物のブラウザで確かめる
+
+手書きの相当品は、こちらの思い込みをそのまま写してしまう。[sample/](sample/) に
+Next.js のページがあり、実際の Chrome から繋いで 3 経路すべての折り返しを確認できる。
+
+```bash
+cargo run --example browser_echo
+```
+
+```bash
+npm --prefix sample run dev
+```
+
+これを通すまでに相互運用の不具合が 3 つ出た。いずれも自前同士では表に出ない。
+内訳は [sample/README.md](sample/README.md) にある。
 
 ### ハフマン符号表の検証
 

@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "sample",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["sample/node_modules/next/dist/bin/next", "dev", "sample"],
+      "port": 3000,
+      "autoPort": true
+    }
+  ]
+}

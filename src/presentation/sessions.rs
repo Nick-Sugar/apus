@@ -22,7 +22,7 @@ use crate::infrastructure::codecs::capsules::{Capsule, CloseSession, encode_caps
 use crate::infrastructure::codecs::http3_frames::{
     encode_web_transport_stream_header, encode_web_transport_unidirectional_header,
 };
-use crate::infrastructure::http3::dispatchers::SessionInboxReader;
+use crate::infrastructure::http3::dispatchers::{BidirectionalStream, SessionInboxReader};
 use crate::presentation::connections::WebTransportConnection;
 use crate::presentation::streams::{RecvStream, SendStream};
 use tokio::sync::Mutex as AsyncMutex;
@@ -71,14 +71,30 @@ impl<'a> SessionConfig<'a> {
 }
 
 /// 確立した WebTransport セッション。
+///
+/// 受信の 3 経路は別々の錠で守る。1 つにまとめると、データグラムを待っている間
+/// ストリームを受け取れなくなる。待ちながら錠を握り続けるため、片方が来るまで
+/// もう片方が進めない。エコーサーバのように両方を並行に扱う使い方は普通なので、
+/// ここは分けておく必要がある。
 #[derive(Debug)]
 pub struct Session {
     connection: WebTransportConnection,
     entity: SessionEntity,
     connect_send: quinn::SendStream,
     connect_recv: quinn::RecvStream,
-    inbox: AsyncMutex<SessionInboxReader>,
+    datagrams: AsyncMutex<DatagramInbox>,
+    bidirectional: AsyncMutex<BidirectionalInbox>,
+    unidirectional: AsyncMutex<UnidirectionalInbox>,
 }
+
+/// このセッション宛のデータグラムを待つ受け口。
+type DatagramInbox = tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>;
+
+/// 相手が開いた双方向ストリームを待つ受け口。
+type BidirectionalInbox = tokio::sync::mpsc::UnboundedReceiver<BidirectionalStream>;
+
+/// 相手が開いた単方向ストリームを待つ受け口。
+type UnidirectionalInbox = tokio::sync::mpsc::UnboundedReceiver<quinn::RecvStream>;
 
 impl Session {
     /// 確立済みの部品からセッションを組み立てる。
@@ -89,7 +105,15 @@ impl Session {
         connect_recv: quinn::RecvStream,
         inbox: SessionInboxReader,
     ) -> Self {
-        Self { connection, entity, connect_send, connect_recv, inbox: AsyncMutex::new(inbox) }
+        Self {
+            connection,
+            entity,
+            connect_send,
+            connect_recv,
+            datagrams: AsyncMutex::new(inbox.datagrams),
+            bidirectional: AsyncMutex::new(inbox.bidirectional),
+            unidirectional: AsyncMutex::new(inbox.unidirectional),
+        }
     }
 
     /// セッション ID を返す。CONNECT ストリームのストリーム ID と同じ。
@@ -148,8 +172,8 @@ impl Session {
     ///
     /// 他のセッション宛は接続側で振り分けられるので、ここには来ない。
     pub async fn read_datagram(&self) -> Result<Vec<u8>> {
-        let mut inbox = self.inbox.lock().await;
-        inbox.datagrams.recv().await.ok_or(Error::Closed)
+        let mut inbox = self.datagrams.lock().await;
+        inbox.recv().await.ok_or(Error::Closed)
     }
 
     // --- ストリーム ---
@@ -193,15 +217,15 @@ impl Session {
 
     /// 相手が開いた双方向ストリームを受け取る。
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream)> {
-        let mut inbox = self.inbox.lock().await;
-        let (send, receive) = inbox.bidirectional.recv().await.ok_or(Error::Closed)?;
+        let mut inbox = self.bidirectional.lock().await;
+        let (send, receive) = inbox.recv().await.ok_or(Error::Closed)?;
         Ok((SendStream::new(send), RecvStream::new(receive)))
     }
 
     /// 相手が開いた単方向ストリームを受け取る。
     pub async fn accept_uni(&self) -> Result<RecvStream> {
-        let mut inbox = self.inbox.lock().await;
-        let receive = inbox.unidirectional.recv().await.ok_or(Error::Closed)?;
+        let mut inbox = self.unidirectional.lock().await;
+        let receive = inbox.recv().await.ok_or(Error::Closed)?;
         Ok(RecvStream::new(receive))
     }
 

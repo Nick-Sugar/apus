@@ -335,7 +335,7 @@ quinn の既定はアイドルタイムアウト 30 秒・生存確認なしで�
 cargo test
 ```
 
-216 テスト (単体 169 + 結合 43 + doc 4)。結合テストは 3 系統ある。
+225 テスト (単体 177 + 結合 44 + doc 4)。結合テストは 3 系統ある。
 
 WebTransport over HTTP/3 はまだ Internet-Draft なので、参照した版を明記している。
 節番号も規範語も版で動くため、単に「draft」とは書かない。
@@ -358,9 +358,26 @@ WebTransport over HTTP/3 はまだ Internet-Draft なので、参照した版を
 一致している。カプセルの名前は -16 で `WT_CLOSE_SESSION` / `WT_DRAIN_SESSION` に
 変わったが、値は同じ。公開名は改名だけのためには変えていない。
 
-`cargo audit` を [.github/workflows/audit.yml](.github/workflows/audit.yml) で
-週次と push のたびに回す。依存を更新していなくても勧告のほうが後から出るので、
-push のときだけでは動きの止まった時期に気づけない。
+```bash
+cargo audit
+```
+
+[.github/workflows/audit.yml](.github/workflows/audit.yml) が週次と push のたびに
+回す。依存を更新していなくても勧告のほうが後から出るので、push のときだけでは
+動きの止まった時期に気づけない。
+
+### 抱えている勧告
+
+**RUSTSEC-2026-0009** (`time` 0.3.45、スタック枯渇による DoS、修正は 0.3.47)。
+
+**公開されるクレートには入らない。** `cargo tree -e no-dev -i time` は空で、経路は
+dev-dependency だけ — 結合テストとサンプルの自己署名証明書を作る rcgen と、
+[examples/browser_echo.rs](examples/browser_echo.rs) が証明書の有効期間を切るのに
+使う直接の dev 依存。どちらも相手由来の入力を `time` に渡さない。
+
+解決版が rustc 1.88 を要求するのに対し、このクレートの `rust-version` は 1.87 なので
+いまは選べない。[.cargo/audit.toml](.cargo/audit.toml) に**外す条件つきで**記録して
+ある。常に赤い CI は読まれなくなり、次の勧告を見落とすため。
 
 **[tests/web_transport_sessions.rs](tests/web_transport_sessions.rs)** — クライアントを
 **手書きの quinn サーバ**と突き合わせる。HTTP/3 のフレーム組み立てをクライアントと

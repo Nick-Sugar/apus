@@ -10,8 +10,8 @@ use crate::domain::errors::{Error, Http3ErrorCode, Result};
 use crate::infrastructure::codecs::buffers::Writer;
 use crate::infrastructure::codecs::http3_frames::{Http3Frame, encode_http3_frame, frame_types};
 use crate::infrastructure::codecs::qpack::{
-    FieldIterator, encode_indexed_field, encode_named_field, encode_section_prefix, find_status,
-    static_indexes,
+    FieldIterator, FieldLine, encode_indexed_field, encode_named_field, encode_section_prefix,
+    find_status, static_indexes,
 };
 use crate::infrastructure::http3::readers::{read_frame, read_frame_body};
 
@@ -20,6 +20,9 @@ const REQUEST_BUFFER_LEN: usize = 1024;
 
 /// 応答を組み立てる作業バッファの大きさ。
 const RESPONSE_BUFFER_LEN: usize = 128;
+
+/// 拡張 CONNECT の応答を待つ上限。
+const RESPONSE_DEADLINE: core::time::Duration = core::time::Duration::from_secs(10);
 
 /// 拡張 CONNECT を送り、応答の `:status` を返す。
 ///
@@ -36,7 +39,11 @@ pub async fn send_connect_request(
     let written = writer.to_position();
     send.write_all(&buffer[..written]).await?;
 
-    read_response_status(receive).await
+    // 期限を置く。CONNECT を受け取って応答しないサーバに、`open_session` を
+    // 永久に握らせない。生存確認を入れているのでアイドルタイムアウトでは解けない。
+    tokio::time::timeout(RESPONSE_DEADLINE, read_response_status(receive))
+        .await
+        .map_err(|_| Error::Http3(Http3ErrorCode::RequestIncomplete))?
 }
 
 /// 応答の HEADERS フレームを読み、`:status` を取り出す。
@@ -95,19 +102,109 @@ pub async fn read_connect_request(receive: &mut quinn::RecvStream) -> Result<Con
 }
 
 /// QPACK のフィールドセクションから疑似ヘッダを取り出す。
+///
+/// 検証は RFC 9114 の 4 つ。違反はいずれも不正なメッセージ (§4.1.2 は
+/// `H3_MESSAGE_ERROR` を求める)。
+///
+/// - 疑似ヘッダは 1 つずつ (§4.3.1)。**重複を後勝ちで上書きしない。**
+///   `:path` を 2 つ載せられると、最初の出現を見る中継や記録層とこちらの判断が
+///   食い違う。
+/// - 疑似ヘッダは通常フィールドより前 (§4.3.4)。
+/// - フィールド名に大文字を含まない (§4.2.2)。
+/// - 定義されていない疑似ヘッダを受け取らない (§4.3.3)。
 fn parse_connect_request(block: &[u8]) -> Result<ConnectRequest> {
     let mut request = ConnectRequest::default();
+    let mut seen = SeenFields::default();
     for line in FieldIterator::new(block)? {
         let line = line?;
-        let Ok(value) = core::str::from_utf8(line.value.as_ref()) else {
-            return Err(Error::Http3(Http3ErrorCode::MessageError));
-        };
-        if !accepts_field_value(value) {
+        let name = line.name.as_ref();
+        let value = read_field_value(&line)?;
+        verify_field_name(name)?;
+        if !name.starts_with(b":") {
+            seen.regular = true;
+            assign_field(&mut request, &mut seen, name, value)?;
+            continue;
+        }
+        if seen.regular {
             return Err(Error::Http3(Http3ErrorCode::MessageError));
         }
-        assign_field(&mut request, line.name.as_ref(), value);
+        assign_pseudo_header(&mut request, &mut seen, name, value)?;
     }
     Ok(request)
+}
+
+/// 1 度しか現れてはならないフィールドの出現記録。
+#[derive(Default)]
+struct SeenFields {
+    method: bool,
+    scheme: bool,
+    protocol: bool,
+    authority: bool,
+    path: bool,
+    origin: bool,
+    /// 通常フィールドを 1 つでも読んだか。
+    regular: bool,
+}
+
+/// フィールド値を文字列として取り出し、通してよい中身か確かめる。
+fn read_field_value<'a>(line: &'a FieldLine<'a>) -> Result<&'a str> {
+    let Ok(value) = core::str::from_utf8(line.value.as_ref()) else {
+        return Err(Error::Http3(Http3ErrorCode::MessageError));
+    };
+    if !accepts_field_value(value) {
+        return Err(Error::Http3(Http3ErrorCode::MessageError));
+    }
+    Ok(value)
+}
+
+/// フィールド名を確かめる。
+///
+/// RFC 9114 §4.2.2 は「フィールド名は符号化の前に小文字へ変換しなければならない。
+/// 大文字を含む要求や応答は不正なメッセージとして扱わなければならない」と述べる。
+/// 制御文字も同じ理由で通さない (値と同様、記録層への注入経路になる)。
+fn verify_field_name(name: &[u8]) -> Result<()> {
+    let clean = name
+        .iter()
+        .all(|byte| !byte.is_ascii_uppercase() && *byte >= 0x20 && *byte != 0x7f);
+    if clean {
+        return Ok(());
+    }
+    Err(Error::Http3(Http3ErrorCode::MessageError))
+}
+
+/// 疑似ヘッダを 1 つ書き込む。重複と未定義は不正なメッセージ。
+fn assign_pseudo_header(
+    request: &mut ConnectRequest,
+    seen: &mut SeenFields,
+    name: &[u8],
+    value: &str,
+) -> Result<()> {
+    let (slot, target) = match name {
+        b":method" => (&mut seen.method, &mut request.method),
+        b":authority" => (&mut seen.authority, &mut request.authority),
+        b":path" => (&mut seen.path, &mut request.path),
+        b":protocol" => {
+            claim_once(&mut seen.protocol)?;
+            request.protocol = Some(value.to_string());
+            return Ok(());
+        }
+        // 定義済みだが保持しない。回数だけ数え、重複を通さない。
+        b":scheme" => return claim_once(&mut seen.scheme),
+        // 定義されていない疑似ヘッダ (RFC 9114 §4.3.3)。
+        _ => return Err(Error::Http3(Http3ErrorCode::MessageError)),
+    };
+    claim_once(slot)?;
+    *target = value.to_string();
+    Ok(())
+}
+
+/// まだ見ていないことを確かめ、見たことにする。
+fn claim_once(slot: &mut bool) -> Result<()> {
+    if *slot {
+        return Err(Error::Http3(Http3ErrorCode::MessageError));
+    }
+    *slot = true;
+    Ok(())
 }
 
 /// フィールド値として通してよい文字だけかを確かめる。
@@ -123,16 +220,22 @@ fn accepts_field_value(value: &str) -> bool {
         .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
 }
 
-/// 1 つのフィールド行を要求へ書き込む。未知のヘッダは無視する。
-fn assign_field(request: &mut ConnectRequest, name: &[u8], value: &str) {
-    match name {
-        b":method" => request.method = value.to_string(),
-        b":protocol" => request.protocol = Some(value.to_string()),
-        b":authority" => request.authority = value.to_string(),
-        b":path" => request.path = value.to_string(),
-        b"origin" => request.origin = Some(value.to_string()),
-        _ => {}
+/// 通常フィールドを 1 つ書き込む。知らないヘッダは無視する。
+///
+/// `origin` は 1 つしか意味を持たない。2 つ載せられると、どちらを見るかで判断が
+/// 変わる。照合する側が最初を、こちらが最後を見るような構成を作らせない。
+fn assign_field(
+    request: &mut ConnectRequest,
+    seen: &mut SeenFields,
+    name: &[u8],
+    value: &str,
+) -> Result<()> {
+    if name != b"origin" {
+        return Ok(());
     }
+    claim_once(&mut seen.origin)?;
+    request.origin = Some(value.to_string());
+    Ok(())
 }
 
 /// 拡張 CONNECT への応答を書く。
@@ -264,6 +367,91 @@ mod tests {
                 "{hostile:?} must not be accepted"
             );
         }
+    }
+
+    /// 前置部と、渡した行をそのまま並べたフィールドセクションを組み立てる。
+    fn build_section(lines: &[(&str, &str)]) -> Vec<u8> {
+        let mut buffer = [0u8; REQUEST_BUFFER_LEN];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        for (name, value) in lines {
+            crate::infrastructure::codecs::qpack::encode_literal_field(name, value, &mut writer)
+                .expect("room");
+        }
+        let written = writer.to_position();
+        buffer[..written].to_vec()
+    }
+
+    /// 正当な拡張 CONNECT の行。ここから 1 点だけ崩して試す。
+    fn well_formed_lines() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":authority", "example.com:4433"),
+            (":path", "/echo"),
+            (":protocol", "webtransport"),
+            ("origin", "https://example.com"),
+        ]
+    }
+
+    #[test]
+    fn accepts_the_well_formed_shape_it_builds_for_the_other_tests() {
+        let parsed = parse_connect_request(&build_section(&well_formed_lines())).expect("valid");
+        assert_eq!(parsed.path, "/echo");
+        assert_eq!(parsed.origin.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn rejects_a_repeated_pseudo_header() {
+        // RFC 9114 §4.3.1。後勝ちで上書きすると、最初の出現を見る中継や記録層と
+        // こちらの判断が食い違う。`:path` を 2 つ載せる形がそれ。
+        let mut lines = well_formed_lines();
+        lines.push((":path", "/elsewhere"));
+        assert!(matches!(
+            parse_connect_request(&build_section(&lines)),
+            Err(Error::Http3(Http3ErrorCode::MessageError))
+        ));
+    }
+
+    #[test]
+    fn rejects_a_repeated_origin() {
+        // 照合する側が最初を、こちらが最後を見る構成を作らせない。
+        let mut lines = well_formed_lines();
+        lines.push(("origin", "https://evil.example"));
+        assert!(parse_connect_request(&build_section(&lines)).is_err());
+    }
+
+    #[test]
+    fn rejects_a_pseudo_header_after_a_regular_field() {
+        // RFC 9114 §4.3.4。
+        let lines = vec![
+            (":method", "CONNECT"),
+            ("origin", "https://example.com"),
+            (":path", "/echo"),
+        ];
+        assert!(matches!(
+            parse_connect_request(&build_section(&lines)),
+            Err(Error::Http3(Http3ErrorCode::MessageError))
+        ));
+    }
+
+    #[test]
+    fn rejects_an_undefined_pseudo_header() {
+        // RFC 9114 §4.3.3。
+        let mut lines = well_formed_lines();
+        lines.insert(0, (":made-up", "1"));
+        assert!(matches!(
+            parse_connect_request(&build_section(&lines)),
+            Err(Error::Http3(Http3ErrorCode::MessageError))
+        ));
+    }
+
+    #[test]
+    fn rejects_an_uppercase_field_name() {
+        // RFC 9114 §4.2.2。QPACK 側でも弾いているので、そこで先に落ちる。
+        let mut lines = well_formed_lines();
+        lines.push(("Origin", "https://example.com"));
+        assert!(parse_connect_request(&build_section(&lines)).is_err());
     }
 
     #[test]

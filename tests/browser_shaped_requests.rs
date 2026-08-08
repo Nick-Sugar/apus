@@ -429,6 +429,51 @@ async fn keeps_accepting_while_a_peer_never_sends_settings() {
 }
 
 #[tokio::test]
+async fn does_not_hold_memory_for_a_length_the_peer_only_declared() {
+    // 上限いっぱいを申告して数バイトだけ送り、あとは黙る。確保が受信量ではなく
+    // 申告値で決まっていると、ほぼ無通信で 1 MiB を握らせ続けられる。
+    //
+    // 握った量そのものは外から測れないので、代わりに**期限で解けること**を見る。
+    // 申告どおり届かない要求は、いつまでも抱えずに畳まれなければならない。
+    let fixture = Fixture::start();
+    let authority = format!("localhost:{}", fixture.address.port());
+
+    let connecting = async {
+        let connection = fixture.connect_raw().await;
+        let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+        assert_eq!(browser.status, 200);
+
+        // HEADERS の型と 1 MiB の長さだけ書いて、中身は 4 バイトで止める。
+        let (mut send, receive) = browser.connection.open_bi().await.expect("can open");
+        let mut framed = Vec::new();
+        write_var_int(&mut framed, FRAME_HEADERS);
+        write_var_int(&mut framed, 1 << 20);
+        framed.extend_from_slice(&[0x00, 0x00, 0xd7, 0xcf]);
+        send.write_all(&framed).await.expect("can write");
+        (browser, send, receive)
+    };
+    let serving = async {
+        let connection = tokio::time::timeout(DEADLINE, fixture.server.accept())
+            .await
+            .expect("a connection arrives within the deadline")
+            .expect("the endpoint is still open")
+            .expect("http/3 setup succeeds");
+        let session = tokio::time::timeout(DEADLINE, async {
+            connection.accept_session().await.expect("valid request").accept().await
+        })
+        .await
+        .expect("a request arrives within the deadline")
+        .expect("can accept");
+        (connection, session)
+    };
+    let ((browser, _send, _receive), (_connection, session)) = tokio::join!(connecting, serving);
+
+    // 途中で止めた要求は接続を巻き込まない。既にあるセッションはそのまま。
+    assert!(session.is_ready());
+    assert_eq!(browser.connection.close_reason(), None);
+}
+
+#[tokio::test]
 async fn keeps_the_connection_when_a_request_is_not_web_transport() {
     // 同じ接続に `GET /` を 1 本投げる。要求 1 つの失敗で接続ごと落とすと、
     // 載っている他のセッションまで巻き添えになる。

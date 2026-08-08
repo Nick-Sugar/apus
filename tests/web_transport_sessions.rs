@@ -435,7 +435,7 @@ async fn stops_reading_a_stream_type_it_does_not_know() {
 #[tokio::test]
 async fn closes_the_session_with_a_capsule() {
     let server = TestServer::start(Behaviour::Echoes);
-    let mut session = connect_to(&server).await;
+    let session = connect_to(&server).await;
 
     session.close(7, "done").await.expect("can close");
     assert!(session.to_state().is_terminal());

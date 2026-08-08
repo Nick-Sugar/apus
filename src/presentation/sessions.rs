@@ -25,6 +25,7 @@ use crate::infrastructure::codecs::http3_frames::{
 use crate::infrastructure::http3::dispatchers::{BidirectionalStream, SessionInboxReader};
 use crate::presentation::connections::WebTransportConnection;
 use crate::presentation::streams::{RecvStream, SendStream};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
@@ -73,15 +74,27 @@ impl<'a> SessionConfig<'a> {
 
 /// 確立した WebTransport セッション。
 ///
-/// 受信の 3 経路は別々の錠で守る。1 つにまとめると、データグラムを待っている間
-/// ストリームを受け取れなくなる。待ちながら錠を握り続けるため、片方が来るまで
-/// もう片方が進めない。エコーサーバのように両方を並行に扱う使い方は普通なので、
-/// ここは分けておく必要がある。
+/// # すべての操作が `&self`
+///
+/// 実際の使い方はセッションを [`std::sync::Arc`] に入れ、データグラムとストリームを
+/// 別のタスクで並行に扱う形になる。そこから `&mut self` の関数は呼べない。
+/// 終了カプセルを送る口は [`Session::close`] しかないので、`&mut self` だと
+/// **普通に書いた時点でセッションを畳めなくなる**。状態と送信口は内側で
+/// 錠を持ち、外からは共有参照だけで足りるようにしてある。
+///
+/// # 受信の 3 経路は別々の錠
+///
+/// 1 つにまとめると、データグラムを待っている間ストリームを受け取れない。
+/// 待ちながら錠を握り続けるため、片方が来るまでもう片方が進めない。
 #[derive(Debug)]
 pub struct Session {
     connection: WebTransportConnection,
-    entity: SessionEntity,
-    connect_send: quinn::SendStream,
+    /// 不変。錠を取らずに読める。
+    id: SessionId,
+    /// 状態機械。見張り役と共有する。
+    state: Arc<Mutex<SessionEntity>>,
+    /// CONNECT ストリームの送信側。終了カプセルを書く先。
+    connect_send: AsyncMutex<quinn::SendStream>,
     datagrams: AsyncMutex<DatagramInbox>,
     bidirectional: AsyncMutex<BidirectionalInbox>,
     unidirectional: AsyncMutex<UnidirectionalInbox>,
@@ -109,17 +122,21 @@ impl Session {
         connect_recv: quinn::RecvStream,
         inbox: SessionInboxReader,
     ) -> Self {
+        let id = entity.to_id();
+        let state = Arc::new(Mutex::new(entity));
         let (sender, closed) = watch::channel(None);
         let watcher = tokio::spawn(watch_connect_stream(
             connect_recv,
             connection.clone(),
-            entity.to_id(),
+            id,
+            Arc::clone(&state),
             sender,
         ));
         Self {
             connection,
-            entity,
-            connect_send,
+            id,
+            state,
+            connect_send: AsyncMutex::new(connect_send),
             datagrams: AsyncMutex::new(inbox.datagrams),
             bidirectional: AsyncMutex::new(inbox.bidirectional),
             unidirectional: AsyncMutex::new(inbox.unidirectional),
@@ -130,22 +147,25 @@ impl Session {
 
     /// セッション ID を返す。CONNECT ストリームのストリーム ID と同じ。
     pub const fn to_id(&self) -> SessionId {
-        self.entity.to_id()
+        self.id
     }
 
     /// 現在の状態を返す。
-    pub const fn to_state(&self) -> SessionState {
-        self.entity.to_state()
+    ///
+    /// 錠が毒されるのは、握ったまま panic したときだけ。守っている区間は代入と
+    /// 判定しかなく panic しないので、起きたなら状態はもう信用できない。失敗と見る。
+    pub fn to_state(&self) -> SessionState {
+        self.state.lock().map_or(SessionState::Failed, |state| state.to_state())
     }
 
     /// 通信できる状態かを判定する。
-    pub const fn is_ready(&self) -> bool {
-        self.entity.to_state().allows_traffic()
+    pub fn is_ready(&self) -> bool {
+        self.to_state().allows_traffic()
     }
 
     /// データグラムを送れるかを判定する。
-    pub const fn accepts_datagrams(&self) -> bool {
-        self.entity.accepts_datagrams()
+    pub fn accepts_datagrams(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.accepts_datagrams())
     }
 
     /// このセッションが乗っている接続を返す。
@@ -242,7 +262,7 @@ impl Session {
     }
 
     /// 通信できる状態かを確かめる。
-    const fn verify_ready(&self) -> Result<()> {
+    fn verify_ready(&self) -> Result<()> {
         if !self.is_ready() {
             return Err(Error::Closed);
         }
@@ -256,12 +276,40 @@ impl Session {
     /// CLOSE_WEBTRANSPORT_SESSION カプセルを CONNECT ストリームへ書いてから
     /// FIN を立てる (draft-ietf-webtrans-http3 §5)。QUIC 接続そのものは閉じないので、
     /// 同じ接続の他のセッションは生き続ける。
-    pub async fn close(&mut self, code: u32, reason: &str) -> Result<()> {
-        if self.entity.to_state().is_terminal() {
+    ///
+    /// 何度呼んでも、また同時に呼んでも、カプセルは 1 度しか出ない。
+    pub async fn close(&self, code: u32, reason: &str) -> Result<()> {
+        if !self.begin_closing(CloseInfo::new(code, reason))? {
             return Ok(());
         }
-        self.entity.record_close_sent(CloseInfo::new(code, reason))?;
+        self.write_close_capsule(code, reason).await?;
+        if let Ok(mut state) = self.state.lock() {
+            state.finish();
+        }
+        // 受信キューも畳む。閉じたセッションで待ち続ける読み手を残さない。
+        // 相手から閉じられたときと同じ扱いにする。片方だけ畳むと、自分で
+        // 閉じた側にだけタスクが残る。
+        crate::presentation::connections::unregister_session(&self.connection, self.id);
+        Ok(())
+    }
 
+    /// 状態を「終了処理中」へ進める。既に進んでいれば [`false`]。
+    ///
+    /// 判定と遷移を 1 つの錠の中で済ませる。分けると、同時に呼ばれたときに
+    /// 両方が通ってカプセルを 2 度書く。
+    fn begin_closing(&self, info: CloseInfo) -> Result<bool> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(Error::Closed);
+        };
+        if state.to_state() != SessionState::Established {
+            return Ok(false);
+        }
+        state.record_close_sent(info)?;
+        Ok(true)
+    }
+
+    /// 終了カプセルを CONNECT ストリームへ書き、FIN を立てる。
+    async fn write_close_capsule(&self, code: u32, reason: &str) -> Result<()> {
         let mut buffer = vec![0u8; reason.len() + 32];
         let mut writer = Writer::new(&mut buffer);
         encode_capsule(
@@ -270,9 +318,9 @@ impl Session {
         )?;
         let written = writer.to_position();
 
-        self.connect_send.write_all(&buffer[..written]).await?;
-        self.connect_send.finish()?;
-        self.entity.finish();
+        let mut send = self.connect_send.lock().await;
+        send.write_all(&buffer[..written]).await?;
+        send.finish()?;
         Ok(())
     }
 
@@ -280,22 +328,17 @@ impl Session {
     ///
     /// 既に閉じていれば待たずに返る。CONNECT ストリームを読むのは内部の見張り役で、
     /// ここはその結果を受け取るだけ。読み手が 2 つあると取り合いになる。
-    pub async fn wait_closed(&mut self) -> Result<CloseInfo> {
-        let info = {
-            let mut receiver = self.closed.clone();
-            let slot = receiver
-                .wait_for(|slot| slot.is_some())
-                .await
-                .map_err(|_| Error::Closed)?;
-            slot.ok_or(Error::Closed)?
-        };
-        self.entity.record_close_received(info);
-        Ok(info)
+    /// 状態機械への記録も見張り役が済ませるので、この関数を呼ばなくても
+    /// [`Session::to_state`] は終了を映す。
+    pub async fn wait_closed(&self) -> Result<CloseInfo> {
+        let mut receiver = self.closed.clone();
+        let slot = receiver.wait_for(|slot| slot.is_some()).await.map_err(|_| Error::Closed)?;
+        slot.ok_or(Error::Closed)
     }
 
     /// 終了情報を返す。終了していなければ [`None`]。
-    pub const fn to_close_info(&self) -> Option<CloseInfo> {
-        self.entity.to_close_info()
+    pub fn to_close_info(&self) -> Option<CloseInfo> {
+        self.state.lock().ok().and_then(|state| state.to_close_info())
     }
 }
 
@@ -304,7 +347,7 @@ impl Drop for Session {
         // 見張りは CONNECT ストリームが終わるまで動く。捨てるほうが先なら止める。
         self.watcher.abort();
         // 振り分け表から外さないと、以後このセッション宛が溜まり続ける。
-        crate::presentation::connections::unregister_session(&self.connection, self.entity.to_id());
+        crate::presentation::connections::unregister_session(&self.connection, self.id);
     }
 }
 
@@ -322,11 +365,18 @@ async fn watch_connect_stream(
     mut connect_recv: quinn::RecvStream,
     connection: WebTransportConnection,
     session_id: SessionId,
+    state: Arc<Mutex<SessionEntity>>,
     closed: watch::Sender<Option<CloseInfo>>,
 ) {
     // 相手がリセットした場合も終わりに変わりはない。理由が読めないだけ。
     let body = connect_recv.read_to_end(MAX_CLOSE_CAPSULE_LEN).await.unwrap_or_default();
-    let _ = closed.send(Some(read_close_capsule(&body).unwrap_or_default()));
+    let info = read_close_capsule(&body).unwrap_or_default();
+    // 状態機械もここで進める。応用が `wait_closed` を呼ばなくても、
+    // `is_ready` が終わったセッションを「まだ使える」と言わないようにする。
+    if let Ok(mut state) = state.lock() {
+        state.record_close_received(info);
+    }
+    let _ = closed.send(Some(info));
     crate::presentation::connections::unregister_session(&connection, session_id);
 }
 

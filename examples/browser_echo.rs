@@ -208,9 +208,12 @@ async fn serve_session(session: Arc<Session>) {
     drop(tokio::spawn(greet_over_a_new_stream(Arc::clone(&session))));
     let datagrams = tokio::spawn(echo_datagrams(Arc::clone(&session)));
     let bidirectional = tokio::spawn(echo_bidirectional_streams(Arc::clone(&session)));
-    let unidirectional = tokio::spawn(echo_unidirectional_streams(session));
+    let unidirectional = tokio::spawn(echo_unidirectional_streams(Arc::clone(&session)));
     let _ = tokio::join!(datagrams, bidirectional, unidirectional);
-    println!("session ended");
+
+    // 共有したままでも閉じられる。相手が先に閉じていれば何も書かずに戻る。
+    let _ = session.close(0, "done").await;
+    println!("session ended  {:?}", session.to_close_info().map(|info| info.code));
 }
 
 /// セッションが立った直後に、サーバ側から双方向ストリームを 1 本開く。

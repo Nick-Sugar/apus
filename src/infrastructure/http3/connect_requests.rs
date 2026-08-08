@@ -55,6 +55,11 @@ async fn read_response_status(receive: &mut quinn::RecvStream) -> Result<u16> {
 ///
 /// 値を所有するのは、読み取りバッファの寿命がここで切れるため。1 セッションにつき
 /// 1 度しか作らないので、確保の回数は問題にならない。
+///
+/// # ここにあるのは相手が決めた値
+///
+/// 制御文字は読み取り時に弾いてあるが、それ以上の検証はしていない。長さも中身も
+/// 相手の自由なので、経路や仮想ホストの判定に使う前に応用側で確かめること。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct ConnectRequest {
     /// `:method`。
@@ -66,6 +71,17 @@ pub struct ConnectRequest {
     /// `:path`。
     pub path: String,
     /// `origin`。ブラウザ以外のクライアントは付けないことがある。
+    ///
+    /// # 照合しないなら、任意のページから繋がれる
+    ///
+    /// WebTransport にプリフライトは無く、同一オリジンポリシーも掛からない。
+    /// ブラウザは利用者の資格情報を載せたまま、どのページからでもこのサーバへ
+    /// 接続できる。サーバが `origin` を照合しないかぎり、悪意あるページが利用者の
+    /// ブラウザを踏み台にできる (CSRF と同じ形)。
+    ///
+    /// ブラウザからの接続を受けるサーバは、**許すオリジンの一覧と突き合わせ、
+    /// 合わなければ拒否すること。** [`None`] を通してよいのは、ブラウザ以外の
+    /// クライアントだけを相手にする場合に限る。ライブラリ側で決め打ちにはしない。
     pub origin: Option<String>,
 }
 
@@ -86,9 +102,25 @@ fn parse_connect_request(block: &[u8]) -> Result<ConnectRequest> {
         let Ok(value) = core::str::from_utf8(line.value.as_ref()) else {
             return Err(Error::Http3(Http3ErrorCode::MessageError));
         };
+        if !accepts_field_value(value) {
+            return Err(Error::Http3(Http3ErrorCode::MessageError));
+        }
         assign_field(&mut request, line.name.as_ref(), value);
     }
     Ok(request)
+}
+
+/// フィールド値として通してよい文字だけかを確かめる。
+///
+/// RFC 9114 §4.1.2 は、制御文字を含むフィールドを不正なメッセージとして
+/// 扱うことを求める。UTF-8 として読めるだけでは足りない。改行や NUL を通すと、
+/// 受け取った `:path` や `origin` をそのまま記録した応用でログ注入が成立する。
+///
+/// 水平タブは許される (RFC 9110 §5.5)。それ以外の C0 と DEL は弾く。
+fn accepts_field_value(value: &str) -> bool {
+    !value
+        .bytes()
+        .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
 }
 
 /// 1 つのフィールド行を要求へ書き込む。未知のヘッダは無視する。
@@ -212,6 +244,34 @@ mod tests {
         assert_eq!(parsed.authority, "example.com:4433");
         assert_eq!(parsed.path, "/echo");
         assert_eq!(parsed.origin.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn rejects_a_field_value_carrying_control_characters() {
+        // RFC 9114 §4.1.2。UTF-8 として読めるだけでは足りない。改行を通すと、
+        // 受け取った経路をそのまま記録した応用でログ注入が成立する。
+        for hostile in ["/echo\nInjected: yes", "/echo\r\n", "/echo\0", "/echo\x7f"] {
+            let request = SessionRequest {
+                authority: "example.com:4433",
+                path: hostile,
+                origin: None,
+            };
+            assert!(
+                matches!(
+                    parse_connect_request(&extract_block(&request)),
+                    Err(Error::Http3(Http3ErrorCode::MessageError))
+                ),
+                "{hostile:?} must not be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_accepting_a_horizontal_tab() {
+        // 水平タブはフィールド値として正当 (RFC 9110 §5.5)。弾きすぎない。
+        assert!(accepts_field_value("a\tb"));
+        assert!(accepts_field_value(""));
+        assert!(!accepts_field_value("a\nb"));
     }
 
     #[test]

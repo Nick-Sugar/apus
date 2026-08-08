@@ -21,7 +21,9 @@ use crate::infrastructure::http3::connect_requests::{
 use crate::infrastructure::http3::control_streams::{open_control_stream, read_peer_settings};
 use crate::infrastructure::http3::dispatchers::{BidirectionalStream, Dispatcher, drive};
 use crate::presentation::sessions::Session;
+use core::time::Duration;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -50,6 +52,34 @@ struct ConnectionState {
     authority: Option<String>,
     /// SETTINGS で相手に通知した、自分が受け入れるセッション数の上限。
     max_sessions: u64,
+    /// まだ受け入れも拒否もされていない要求の数。
+    reserved: Arc<AtomicUsize>,
+}
+
+/// 受け入れ待ちの 1 枠。落ちた時点で数が戻る。
+#[derive(Debug)]
+struct ReservedSlot(Arc<AtomicUsize>);
+
+impl Drop for ReservedSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 1 本の要求ストリームだけを断る。接続には触れない。
+async fn refuse_stream(send: &mut quinn::SendStream, status: u16) -> Result<()> {
+    write_connect_response(send, status).await?;
+    send.finish()?;
+    Ok(())
+}
+
+/// 期限つきで拡張 CONNECT を読み、WebTransport のものか確かめる。
+async fn read_web_transport_request(receive: &mut quinn::RecvStream) -> Result<ConnectRequest> {
+    let request = tokio::time::timeout(REQUEST_DEADLINE, read_connect_request(receive))
+        .await
+        .map_err(|_| Error::Http3(Http3ErrorCode::RequestIncomplete))??;
+    verify_web_transport_request(&request)?;
+    Ok(request)
 }
 
 impl Drop for ConnectionState {
@@ -68,6 +98,14 @@ impl Drop for ConnectionState {
 /// 429 は「いまは多すぎる」であって「その経路が無い」ではない。1 本閉じれば
 /// 通るので、後で試し直せることが相手に伝わる。
 const SESSION_LIMIT_STATUS: u16 = 429;
+
+/// 読めない要求へ返す状態コード。
+const BAD_REQUEST_STATUS: u16 = 400;
+
+/// 拡張 CONNECT を読み切るのに待つ上限。
+///
+/// HEADERS のフレーム型だけ書いて黙る相手に、その接続の受け入れを止めさせない。
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 impl WebTransportConnection {
     /// クライアントとして HTTP/3 を確立する。
@@ -88,6 +126,7 @@ impl WebTransportConnection {
                 requests: None,
                 authority: Some(authority.to_string()),
                 max_sessions,
+                reserved: Arc::new(AtomicUsize::new(0)),
             }),
         })
     }
@@ -112,6 +151,7 @@ impl WebTransportConnection {
                 requests: Some(AsyncMutex::new(requests)),
                 authority: None,
                 max_sessions,
+                reserved: Arc::new(AtomicUsize::new(0)),
             }),
         })
     }
@@ -191,34 +231,68 @@ impl WebTransportConnection {
     /// 受信キューを確保するので、相手に確保量を決めさせることになる。
     pub async fn accept_session(&self) -> Result<IncomingSession> {
         loop {
-            let incoming = self.receive_session_request().await?;
-            if self.count_sessions() < self.to_session_limit() {
-                return Ok(incoming);
+            let (send, receive) = self.receive_request_stream().await?;
+            let Some((request, mut send, receive)) = self.qualify_request(send, receive).await
+            else {
+                continue;
+            };
+            if self.count_pending_sessions() >= self.to_session_limit() {
+                // 断っても接続は残す。1 本閉じれば次は受けられる。
+                let _ = refuse_stream(&mut send, SESSION_LIMIT_STATUS).await;
+                continue;
             }
-            // 断っても接続は残す。1 本閉じれば次は受けられる。
-            let _ = incoming.reject(SESSION_LIMIT_STATUS).await;
+            return Ok(IncomingSession {
+                connection: self.clone(),
+                request,
+                connect_send: send,
+                connect_recv: receive,
+                _reserved: self.reserve_session_slot(),
+            });
         }
     }
 
-    /// 拡張 CONNECT を 1 つ読み、WebTransport のものか確かめる。
-    async fn receive_session_request(&self) -> Result<IncomingSession> {
+    /// 要求を運ぶ双方向ストリームを 1 本受け取る。
+    ///
+    /// [`Err`] を返すのは接続が終わったときだけ。個々の要求の失敗はここには来ない。
+    async fn receive_request_stream(&self) -> Result<BidirectionalStream> {
         let requests = self
             .inner
             .requests
             .as_ref()
             .ok_or(Error::Http3(Http3ErrorCode::GeneralProtocolError))?;
-        let (send, mut receive) = {
-            let mut guard = requests.lock().await;
-            guard.recv().await.ok_or(Error::Closed)?
+        let mut guard = requests.lock().await;
+        guard.recv().await.ok_or(Error::Closed)
+    }
+
+    /// 要求を読み、WebTransport の拡張 CONNECT か確かめる。
+    ///
+    /// **読めない要求はそのストリームだけ断り、[`None`] を返す。** 接続ごと落とすと、
+    /// 同じ接続に載っている他のセッションまで巻き添えになる。`GET /` を 1 本
+    /// 投げるだけで全部切れる、という壊し方ができてしまう。
+    async fn qualify_request(
+        &self,
+        mut send: quinn::SendStream,
+        mut receive: quinn::RecvStream,
+    ) -> Option<(ConnectRequest, quinn::SendStream, quinn::RecvStream)> {
+        let Ok(request) = read_web_transport_request(&mut receive).await else {
+            let _ = refuse_stream(&mut send, BAD_REQUEST_STATUS).await;
+            return None;
         };
-        let request = read_connect_request(&mut receive).await?;
-        verify_web_transport_request(&request)?;
-        Ok(IncomingSession {
-            connection: self.clone(),
-            request,
-            connect_send: send,
-            connect_recv: receive,
-        })
+        Some((request, send, receive))
+    }
+
+    /// 受け入れ待ちを 1 つ数え上げる。落ちたら減る。
+    fn reserve_session_slot(&self) -> ReservedSlot {
+        self.inner.reserved.fetch_add(1, Ordering::Relaxed);
+        ReservedSlot(Arc::clone(&self.inner.reserved))
+    }
+
+    /// 台帳に載っているぶんと、受け入れ待ちのぶんを足して返す。
+    ///
+    /// 登録は応用が [`IncomingSession::accept`] を呼ぶまで起きない。台帳だけを
+    /// 見ていると、受け入れる前に何本も取り出して上限を越えられる。
+    fn count_pending_sessions(&self) -> usize {
+        self.count_sessions() + self.inner.reserved.load(Ordering::Relaxed)
     }
 
     /// 自分が相手に通知したセッション数の上限を返す。
@@ -274,6 +348,8 @@ pub struct IncomingSession {
     request: ConnectRequest,
     connect_send: quinn::SendStream,
     connect_recv: quinn::RecvStream,
+    /// 上限の勘定に入れておく枠。この型が落ちれば戻る。
+    _reserved: ReservedSlot,
 }
 
 impl IncomingSession {

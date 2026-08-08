@@ -149,6 +149,19 @@ fn build_browser_field_section(authority: &str, path: &str) -> Vec<u8> {
     block
 }
 
+/// WebTransport ではない、ただの `GET /` のフィールドセクションを組み立てる。
+fn build_plain_get_section(authority: &str) -> Vec<u8> {
+    let mut block = Vec::new();
+    block.extend([0x00, 0x00]);
+    // `:method: GET` は静的索引 17、`:scheme: https` は 23、`:path: /` は 1。
+    write_prefixed_integer(&mut block, 0b1100_0000, 6, 17);
+    write_prefixed_integer(&mut block, 0b1100_0000, 6, 23);
+    write_prefixed_integer(&mut block, 0b1100_0000, 6, 1);
+    write_prefixed_integer(&mut block, 0b0101_0000, 4, 0);
+    write_huffman_literal(&mut block, 0x80, 7, authority);
+    block
+}
+
 /// HTTP/3 フレームに包む。
 fn build_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
     let mut framed = Vec::new();
@@ -386,6 +399,74 @@ async fn accept_session(server: &WebTransportServer) -> Session {
     .await
     .expect("a request arrives within the deadline")
     .expect("can accept")
+}
+
+#[tokio::test]
+async fn keeps_accepting_while_a_peer_never_sends_settings() {
+    // QUIC の握手だけ済ませて制御ストリームを開かない相手を 1 本ぶら下げる。
+    // 初期化を受け入れの中で待つと、以後どの接続も返らなくなる。無認証・
+    // 送信バイトほぼゼロで待ち受け全体を止められる形。
+    let fixture = Fixture::start();
+    let authority = format!("localhost:{}", fixture.address.port());
+
+    let connecting = async {
+        // 先に黙る相手をぶら下げてから、まともな相手が繋ぐ。握手そのものは
+        // サーバが受け入れを回していないと進まないので、並行に走らせる。
+        let silent = fixture.connect_raw().await;
+        let connection = fixture.connect_raw().await;
+        let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+        (silent, browser)
+    };
+    let accepting = accept_session(&fixture.server);
+    let ((silent, browser), session) = tokio::join!(connecting, accepting);
+
+    assert_eq!(browser.status, 200, "a well-behaved peer must still get through");
+    assert!(session.is_ready());
+    assert_eq!(silent.close_reason(), None, "the silent peer is still being waited on");
+}
+
+#[tokio::test]
+async fn keeps_the_connection_when_a_request_is_not_web_transport() {
+    // 同じ接続に `GET /` を 1 本投げる。要求 1 つの失敗で接続ごと落とすと、
+    // 載っている他のセッションまで巻き添えになる。
+    let fixture = Fixture::start();
+    let authority = format!("localhost:{}", fixture.address.port());
+
+    let connecting = async {
+        let connection = fixture.connect_raw().await;
+        let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+        assert_eq!(browser.status, 200);
+
+        let (mut send, mut receive) = browser.connection.open_bi().await.expect("can open");
+        let block = build_plain_get_section(&authority);
+        send.write_all(&build_frame(FRAME_HEADERS, &block)).await.expect("can write");
+        let (frame_type, payload) =
+            read_frame(&mut receive).await.expect("a response arrives");
+        assert_eq!(frame_type, FRAME_HEADERS);
+        (browser, read_status(&payload))
+    };
+    let serving = async {
+        let connection = tokio::time::timeout(DEADLINE, fixture.server.accept())
+            .await
+            .expect("a connection arrives within the deadline")
+            .expect("the endpoint is still open")
+            .expect("http/3 setup succeeds");
+        let session = tokio::time::timeout(DEADLINE, async {
+            connection.accept_session().await.expect("valid request").accept().await
+        })
+        .await
+        .expect("a request arrives within the deadline")
+        .expect("can accept");
+        // 受け付けない要求は `accept_session` の中で断り、待ち続ける。
+        let listening = connection.clone();
+        drop(tokio::spawn(async move { listening.accept_session().await }));
+        session
+    };
+    let ((browser, status), session) = tokio::join!(connecting, serving);
+
+    assert_eq!(status, 400, "a request that is not WebTransport gets its own refusal");
+    assert!(session.is_ready(), "the session already on this connection survives");
+    assert_eq!(browser.connection.close_reason(), None, "the connection stays open");
 }
 
 #[tokio::test]

@@ -79,7 +79,8 @@ async fn main() -> rustport::Result<()> {
     let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
 
     while let Some(connection) = server.accept().await {
-        let connection = connection?;
+        // 初期化に失敗した接続で待ち受けを終わらせない。
+        let Ok(connection) = connection else { continue };
         tokio::spawn(async move {
             // 1 本の接続に複数のセッションが載る。
             while let Ok(incoming) = connection.accept_session().await {
@@ -87,6 +88,11 @@ async fn main() -> rustport::Result<()> {
                 // 誰を通すかはライブラリが決めることではない。
                 if incoming.peek_request().path != "/echo" {
                     let _ = incoming.reject(404).await;
+                    continue;
+                }
+                // origin の照合は省けない。下の節を参照。
+                if incoming.peek_request().origin.as_deref() != Some("https://app.example.com") {
+                    let _ = incoming.reject(403).await;
                     continue;
                 }
                 let Ok(session) = incoming.accept().await else { continue };
@@ -104,6 +110,25 @@ async fn main() -> rustport::Result<()> {
 
 `IncomingSession` は `accept` か `reject` のどちらかを必ず呼ぶこと。どちらも
 呼ばずに捨てると、クライアントは応答を待ったままアイドルタイムアウトを迎える。
+
+### origin の照合は省けない
+
+WebTransport にプリフライトは無く、同一オリジンポリシーも掛からない。ブラウザは
+利用者の資格情報を載せたまま、**どのページからでも**このサーバへ繋げる。照合しない
+かぎり、悪意あるページが利用者のブラウザを踏み台にできる (CSRF と同じ形)。
+
+```rust
+const ALLOWED: &str = "https://app.example.com";
+
+if incoming.peek_request().origin.as_deref() != Some(ALLOWED) {
+    let _ = incoming.reject(403).await;
+    continue;
+}
+```
+
+誰を通すかはライブラリが決めることではないので既定では素通しになる。決めるのは
+呼び出し側だが、**決めないという選択肢は無い**。`origin` が [`None`] なのは
+ブラウザ以外のクライアントで、それを許すかどうかも方針として決めること。
 
 ### 1 接続に複数セッション
 
@@ -234,7 +259,11 @@ quinn の既定はアイドルタイムアウト 30 秒・生存確認なしで�
 cargo test
 ```
 
-200 テスト (単体 165 + 結合 31 + doc 4)。結合テストは 3 系統ある。
+206 テスト (単体 169 + 結合 33 + doc 4)。結合テストは 3 系統ある。
+
+`cargo audit` を [.github/workflows/audit.yml](.github/workflows/audit.yml) で
+週次と push のたびに回す。依存を更新していなくても勧告のほうが後から出るので、
+push のときだけでは動きの止まった時期に気づけない。
 
 **[tests/web_transport_sessions.rs](tests/web_transport_sessions.rs)** — クライアントを
 **手書きの quinn サーバ**と突き合わせる。HTTP/3 のフレーム組み立てをクライアントと

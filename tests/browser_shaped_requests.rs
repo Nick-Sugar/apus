@@ -41,14 +41,34 @@ const STREAM_GREASE: u64 = 0x1f * 5 + 0x21;
 /// GREASE の SETTINGS 識別子 (`0x1f * 7 + 0x21`)。
 const SETTING_GREASE: u64 = 0x1f * 7 + 0x21;
 
-/// 拡張 CONNECT を有効にする設定。
-const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
-
-/// HTTP Datagram を有効にする設定。
+/// HTTP Datagram を有効にする設定 (RFC 9297)。
 const SETTING_H3_DATAGRAM: u64 = 0x33;
 
-/// WebTransport のセッション数上限。
-const SETTING_WEBTRANSPORT_MAX_SESSIONS: u64 = 0xc671_706a;
+/// HTTP Datagram の草案 04 時代の設定。ブラウザは今も両方出す。
+const SETTING_H3_DATAGRAM_DRAFT04: u64 = 0x00ff_d277;
+
+/// WebTransport を有効にする設定 (draft-02)。
+///
+/// ブラウザが出すのはこちらだけで、新しい `WEBTRANSPORT_MAX_SESSIONS`
+/// (0xc671706a) は出さない。実測した Chromium 141 の SETTINGS に基づく。
+const SETTING_ENABLE_WEBTRANSPORT: u64 = 0x2b60_3742;
+
+/// QPACK 動的テーブルの容量。ブラウザは自分が受け入れる値として 64 KiB を出す。
+const SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
+
+/// QPACK のブロック可能ストリーム数。
+const SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
+
+/// `origin` の静的テーブル索引 (RFC 9204 Appendix A)。
+///
+/// 4 ビット前置には収まらないので継続バイトを伴う。ブラウザはこの索引で送る。
+const ORIGIN_STATIC_INDEX: u64 = 90;
+
+/// 本クレートが名前を知らない静的テーブル索引。
+///
+/// 表は全 99 件を持たない。知らない索引は誤りではなく、読み飛ばす対象。
+/// 弾くと、この種の項目を索引で送るブラウザが 1 つも通らなくなる。
+const UNKNOWN_STATIC_INDEX: u64 = 95;
 
 /// 可変長整数を書く (RFC 9000 §16)。
 fn write_var_int(destination: &mut Vec<u8>, value: u64) {
@@ -109,9 +129,20 @@ fn build_browser_field_section(authority: &str, path: &str) -> Vec<u8> {
     write_huffman_literal(&mut block, 0b0010_1000, 3, ":protocol");
     write_huffman_literal(&mut block, 0x80, 7, "webtransport");
 
-    // `origin` と、本クレートが解釈しないヘッダ。
-    write_huffman_literal(&mut block, 0b0010_1000, 3, "origin");
+    // ブラウザは draft-02 の目印を付ける。本クレートは解釈しない。
+    write_huffman_literal(&mut block, 0b0010_1000, 3, "sec-webtransport-http3-draft02");
+    write_prefixed_integer(&mut block, 0x00, 7, 1);
+    block.push(b'1');
+
+    // `origin` は**静的テーブルの索引 90** で来る。リテラルではない。
+    // ここを索引で書くのが要点で、表に 90 が無いと拡張 CONNECT ごと読めない。
+    write_prefixed_integer(&mut block, 0b0101_0000, 4, ORIGIN_STATIC_INDEX);
     write_huffman_literal(&mut block, 0x80, 7, "https://example.com");
+
+    // 本クレートが名前を知らない索引。読み飛ばせなければならない。
+    write_prefixed_integer(&mut block, 0b1100_0000, 6, UNKNOWN_STATIC_INDEX);
+
+    // 名前も値もリテラルの、解釈しないヘッダ。
     write_huffman_literal(&mut block, 0b0010_1000, 3, "user-agent");
     write_huffman_literal(&mut block, 0x80, 7, "Mozilla/5.0 (pretend browser)");
 
@@ -127,17 +158,32 @@ fn build_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
     framed
 }
 
-/// GREASE を混ぜた制御ストリームの中身を組み立てる。
+/// 制御ストリームの中身を組み立てる。
+///
+/// 中身は Chromium 141 が実際に送ってきた SETTINGS をそのまま写したもの。
+/// 2 つの不在が重要で、どちらも推測では書けない。
+///
+/// - **`SETTINGS_ENABLE_CONNECT_PROTOCOL` が無い。** サーバが出す設定であり、
+///   RFC 8441 §3 は「サーバが受け取っても効果はない」と述べる。ここで送って
+///   しまうと、サーバがそれを要求していても試験は通り、本物のブラウザだけが
+///   弾かれる。
+/// - **`SETTINGS_WEBTRANSPORT_MAX_SESSIONS` が無い。** ブラウザは可否だけを表す
+///   古い `ENABLE_WEBTRANSPORT` しか出さない。新しいほうだけを見ていると、
+///   相手を WebTransport 非対応と判定してしまう。
 fn build_control_stream() -> Vec<u8> {
     let mut settings = Vec::new();
     // GREASE を先頭に置く。受け手は読み飛ばさなければならない。
     write_var_int(&mut settings, SETTING_GREASE);
     write_var_int(&mut settings, 0xdead);
-    write_var_int(&mut settings, SETTING_ENABLE_CONNECT_PROTOCOL);
-    write_var_int(&mut settings, 1);
+    write_var_int(&mut settings, SETTING_QPACK_MAX_TABLE_CAPACITY);
+    write_var_int(&mut settings, 65536);
+    write_var_int(&mut settings, SETTING_QPACK_BLOCKED_STREAMS);
+    write_var_int(&mut settings, 100);
     write_var_int(&mut settings, SETTING_H3_DATAGRAM);
     write_var_int(&mut settings, 1);
-    write_var_int(&mut settings, SETTING_WEBTRANSPORT_MAX_SESSIONS);
+    write_var_int(&mut settings, SETTING_H3_DATAGRAM_DRAFT04);
+    write_var_int(&mut settings, 1);
+    write_var_int(&mut settings, SETTING_ENABLE_WEBTRANSPORT);
     write_var_int(&mut settings, 1);
 
     let mut stream = Vec::new();

@@ -18,39 +18,48 @@ use crate::infrastructure::codecs::buffers::{Reader, Writer};
 use crate::infrastructure::codecs::huffman_codes;
 use std::borrow::Cow;
 
-/// 本実装が参照する静的テーブルの範囲 (RFC 9204 Appendix A の先頭 31 件)。
-const STATIC_TABLE: [(&str, &str); 31] = [
-    (":authority", ""),
-    (":path", "/"),
-    ("age", "0"),
-    ("content-disposition", ""),
-    ("content-length", "0"),
-    ("cookie", ""),
-    ("date", ""),
-    ("etag", ""),
-    ("if-modified-since", ""),
-    ("if-none-match", ""),
-    ("last-modified", ""),
-    ("link", ""),
-    ("location", ""),
-    ("referer", ""),
-    ("set-cookie", ""),
-    (":method", "CONNECT"),
-    (":method", "DELETE"),
-    (":method", "GET"),
-    (":method", "HEAD"),
-    (":method", "OPTIONS"),
-    (":method", "POST"),
-    (":method", "PUT"),
-    (":scheme", "http"),
-    (":scheme", "https"),
-    (":status", "103"),
-    (":status", "200"),
-    (":status", "304"),
-    (":status", "404"),
-    (":status", "503"),
-    ("accept", "*/*"),
-    ("accept", "application/dns-message"),
+/// 本実装が名前を知っている静的テーブルの項目 (RFC 9204 Appendix A)。
+///
+/// 全 99 件は持たない。持つのは符号化に使うものと、拡張 CONNECT を読むのに要る
+/// ものだけ。索引を明記した組で持つのは、途中を飛ばすため。
+///
+/// **知らない索引は誤りではない。** QPACK の表現は自己完結していて、名前を
+/// 知らなくても次の項目へ進める。ブラウザは `sec-fetch-*` のような項目を索引で
+/// 送ってくるので、知らない索引を弾くと本物のブラウザが 1 つも通らない。
+/// 索引 90 (`origin`) はブラウザが必ず送る。ここに無いと拡張 CONNECT が読めない。
+const STATIC_TABLE: [(u64, &str, &str); 32] = [
+    (0, ":authority", ""),
+    (1, ":path", "/"),
+    (2, "age", "0"),
+    (3, "content-disposition", ""),
+    (4, "content-length", "0"),
+    (5, "cookie", ""),
+    (6, "date", ""),
+    (7, "etag", ""),
+    (8, "if-modified-since", ""),
+    (9, "if-none-match", ""),
+    (10, "last-modified", ""),
+    (11, "link", ""),
+    (12, "location", ""),
+    (13, "referer", ""),
+    (14, "set-cookie", ""),
+    (15, ":method", "CONNECT"),
+    (16, ":method", "DELETE"),
+    (17, ":method", "GET"),
+    (18, ":method", "HEAD"),
+    (19, ":method", "OPTIONS"),
+    (20, ":method", "POST"),
+    (21, ":method", "PUT"),
+    (22, ":scheme", "http"),
+    (23, ":scheme", "https"),
+    (24, ":status", "103"),
+    (25, ":status", "200"),
+    (26, ":status", "304"),
+    (27, ":status", "404"),
+    (28, ":status", "503"),
+    (29, "accept", "*/*"),
+    (30, "accept", "application/dns-message"),
+    (90, "origin", ""),
 ];
 
 /// 静的テーブルの索引。
@@ -82,25 +91,28 @@ pub struct FieldLine<'a> {
     pub value: Cow<'a, [u8]>,
 }
 
-/// 静的テーブルの索引から `(名前, 値)` を引く。
+/// 静的テーブルの索引から `(名前, 値)` を引く。知らない索引なら [`None`]。
 pub fn find_static_entry(index: u64) -> Option<(&'static str, &'static str)> {
-    STATIC_TABLE.get(usize::try_from(index).ok()?).copied()
+    STATIC_TABLE
+        .iter()
+        .find(|(entry_index, _, _)| *entry_index == index)
+        .map(|(_, name, value)| (*name, *value))
 }
 
 /// 名前と値の組に完全一致する静的テーブル索引を探す。
 pub fn find_static_index(name: &str, value: &str) -> Option<u64> {
     STATIC_TABLE
         .iter()
-        .position(|(entry_name, entry_value)| *entry_name == name && *entry_value == value)
-        .map(|position| position as u64)
+        .find(|(_, entry_name, entry_value)| *entry_name == name && *entry_value == value)
+        .map(|(index, _, _)| *index)
 }
 
 /// 名前だけが一致する静的テーブル索引を探す。
 pub fn find_static_name_index(name: &str) -> Option<u64> {
     STATIC_TABLE
         .iter()
-        .position(|(entry_name, _)| *entry_name == name)
-        .map(|position| position as u64)
+        .find(|(_, entry_name, _)| *entry_name == name)
+        .map(|(index, _, _)| *index)
 }
 
 /// フィールドセクションの前置部を書く。
@@ -269,14 +281,28 @@ pub fn decode_field_line<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, C
     Err(CodecError::MalformedField)
 }
 
+/// 名前を知らない静的テーブル項目を表す名前。
+///
+/// 空はフィールド名として正当でない (RFC 9110 §5.1) ので、呼び出し側が名前で
+/// 照合しているかぎり取り違えない。
+const UNKNOWN_NAME: &[u8] = b"";
+
 /// 索引参照のフィールド行を読む。
+///
+/// 知らない索引でも誤りにしない。表現は索引だけで完結しているので、名前が
+/// 引けなくても次の項目へ進める。
 fn decode_indexed_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, CodecError> {
     let (index, first_byte) = decode_prefixed_integer(reader, 6)?;
     if first_byte & 0b0100_0000 == 0 {
-        // T=0 は動的テーブル参照。
+        // T=0 は動的テーブル参照。容量 0 を通知しているので来てはならない。
         return Err(CodecError::MalformedField);
     }
-    let (name, value) = find_static_entry(index).ok_or(CodecError::MalformedField)?;
+    let Some((name, value)) = find_static_entry(index) else {
+        return Ok(FieldLine {
+            name: Cow::Borrowed(UNKNOWN_NAME),
+            value: Cow::Borrowed(UNKNOWN_NAME),
+        });
+    };
     Ok(FieldLine {
         name: Cow::Borrowed(name.as_bytes()),
         value: Cow::Borrowed(value.as_bytes()),
@@ -284,13 +310,16 @@ fn decode_indexed_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, Co
 }
 
 /// 名前参照 + 値リテラルのフィールド行を読む。
+///
+/// 名前を知らなくても値は読む。読み飛ばさないと次の項目の頭がずれる。
 fn decode_named_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, CodecError> {
     let (index, first_byte) = decode_prefixed_integer(reader, 4)?;
     if first_byte & 0b0001_0000 == 0 {
         return Err(CodecError::MalformedField);
     }
-    let (name, _) = find_static_entry(index).ok_or(CodecError::MalformedField)?;
-    Ok(FieldLine { name: Cow::Borrowed(name.as_bytes()), value: decode_string(reader)? })
+    let value = decode_string(reader)?;
+    let name = find_static_entry(index).map_or(UNKNOWN_NAME, |(name, _)| name.as_bytes());
+    Ok(FieldLine { name: Cow::Borrowed(name), value })
 }
 
 /// 名前も値もリテラルのフィールド行を読む。
@@ -582,5 +611,55 @@ mod tests {
         assert_eq!(find_static_index(":scheme", "https"), Some(23));
         assert_eq!(find_static_name_index(":authority"), Some(0));
         assert_eq!(find_static_index(":method", "TRACE"), None);
+    }
+
+    #[test]
+    fn knows_the_static_index_browsers_use_for_origin() {
+        // ブラウザは `origin` をリテラルではなく索引 90 で送る。実測で確かめた
+        // 唯一の 31 番以降の項目。無いと拡張 CONNECT がまるごと読めない。
+        assert_eq!(find_static_name_index("origin"), Some(90));
+        assert_eq!(find_static_entry(90), Some(("origin", "")));
+    }
+
+    #[test]
+    fn skips_an_indexed_field_whose_name_it_does_not_know() {
+        // 表は全 99 件を持たない。知らない索引で止まると、`sec-fetch-*` の類を
+        // 索引で送るブラウザが 1 つも通らなくなる。
+        let mut buffer = [0u8; 32];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        encode_indexed_field(95, &mut writer).expect("room");
+        encode_indexed_field(static_indexes::METHOD_CONNECT, &mut writer).expect("room");
+        let written = writer.to_position();
+
+        let lines: Vec<FieldLine<'_>> = FieldIterator::new(&buffer[..written])
+            .expect("valid prefix")
+            .map(|line| line.expect("readable"))
+            .collect();
+        assert_eq!(lines.len(), 2, "the unknown entry must not swallow the next one");
+        assert!(lines[0].name.is_empty(), "an unknown index has no name to report");
+        assert_eq!(lines[1].name.as_ref(), b":method");
+        assert_eq!(lines[1].value.as_ref(), b"CONNECT");
+    }
+
+    #[test]
+    fn skips_a_named_reference_whose_name_it_does_not_know() {
+        // 名前が引けなくても値は読み飛ばす必要がある。飛ばさないと次の項目の
+        // 頭がずれ、そこから先が全部壊れる。
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        encode_named_field(95, "Mozilla/5.0", &mut writer).expect("room");
+        encode_indexed_field(static_indexes::SCHEME_HTTPS, &mut writer).expect("room");
+        let written = writer.to_position();
+
+        let lines: Vec<FieldLine<'_>> = FieldIterator::new(&buffer[..written])
+            .expect("valid prefix")
+            .map(|line| line.expect("readable"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].name.is_empty());
+        assert_eq!(lines[0].value.as_ref(), b"Mozilla/5.0", "the value is still readable");
+        assert_eq!(lines[1].value.as_ref(), b"https");
     }
 }

@@ -57,7 +57,12 @@ pub struct SessionRequest<'a> {
     pub origin: Option<&'a str>,
 }
 
-/// クライアントが送る SETTINGS フレームを書き出す。
+/// 自分が送る SETTINGS フレームを書き出す。クライアントとサーバで同じ内容。
+///
+/// WebTransport の可否を **2 通りで通知する**。仕様は改訂で
+/// `ENABLE_WEBTRANSPORT` (可否) から `WEBTRANSPORT_MAX_SESSIONS` (数) へ移ったが、
+/// ブラウザはまだ古いほうしか読まない。新しいほうだけを出すと、ブラウザは
+/// CONNECT を送る前に「非対応」と判断して打ち切る。
 pub fn write_client_settings(
     max_sessions: u64,
     writer: &mut Writer<'_>,
@@ -66,6 +71,7 @@ pub fn write_client_settings(
         (settings::ENABLE_CONNECT_PROTOCOL, 1),
         (settings::H3_DATAGRAM, 1),
         (settings::WEBTRANSPORT_MAX_SESSIONS, max_sessions),
+        (settings::ENABLE_WEBTRANSPORT, u64::from(max_sessions > 0)),
         // 動的テーブルを使わせない。既定も 0 だが、明示しておくと相手の実装が
         // 既定値をどう扱うかに左右されない。容量 0 なら相手は挿入命令を送れず、
         // こちらがブロックされることもない (RFC 9204 §3.2.2)。
@@ -81,17 +87,26 @@ pub fn write_client_settings(
     Ok(())
 }
 
-/// サーバの SETTINGS ペイロードから対応状況を読み取る。
+/// 相手の SETTINGS ペイロードから対応状況を読み取る。
+///
+/// 数を通知する新しい設定と、可否だけの古い設定の両方を受ける。古いほうしか
+/// 来なければ 1 本として扱う。可否には本数の情報がないので、いちばん少ない
+/// 見積もりを採る。
 pub fn read_peer_capabilities(entries: &[u8]) -> Result<PeerCapabilities> {
     let mut capabilities = PeerCapabilities::default();
+    let mut enables_web_transport = false;
     for entry in iterate_settings(entries) {
         let (identifier, value) = entry?;
         match identifier {
             settings::ENABLE_CONNECT_PROTOCOL => capabilities.accepts_extended_connect = value == 1,
             settings::H3_DATAGRAM => capabilities.accepts_datagrams = value == 1,
             settings::WEBTRANSPORT_MAX_SESSIONS => capabilities.max_sessions = value,
+            settings::ENABLE_WEBTRANSPORT => enables_web_transport = value == 1,
             _ => {}
         }
+    }
+    if enables_web_transport && capabilities.max_sessions == 0 {
+        capabilities.max_sessions = 1;
     }
     Ok(capabilities)
 }
@@ -188,6 +203,62 @@ mod tests {
         assert!(capabilities.accepts_extended_connect);
         assert!(capabilities.accepts_datagrams);
         assert_eq!(capabilities.max_sessions, 4);
+    }
+
+    #[test]
+    fn advertises_web_transport_in_both_the_old_and_new_form() {
+        // ブラウザは古い可否だけの設定しか読まない。新しい数の設定だけを出すと、
+        // CONNECT を送る前に「非対応」と判断されて打ち切られる。
+        let mut buffer = [0u8; 128];
+        let mut writer = Writer::new(&mut buffer);
+        write_client_settings(4, &mut writer).expect("room");
+        let written = writer.to_position();
+
+        let mut reader = Reader::new(&buffer[..written]);
+        let Http3Frame::Settings { entries } =
+            decode_http3_frame(&mut reader).expect("valid frame")
+        else {
+            panic!("expected a SETTINGS frame");
+        };
+        let advertised: Vec<(u64, u64)> =
+            iterate_settings(entries).map(|entry| entry.expect("valid")).collect();
+        assert!(advertised.contains(&(settings::WEBTRANSPORT_MAX_SESSIONS, 4)));
+        assert!(advertised.contains(&(settings::ENABLE_WEBTRANSPORT, 1)));
+    }
+
+    #[test]
+    fn reads_a_peer_that_only_knows_the_old_web_transport_setting() {
+        // Chromium 141 が実際に出す形。数の設定は無く、可否だけが来る。
+        let entries = [
+            (settings::ENABLE_CONNECT_PROTOCOL, 1),
+            (settings::H3_DATAGRAM, 1),
+            (settings::ENABLE_WEBTRANSPORT, 1),
+        ];
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_settings(&entries, &mut writer).expect("room");
+        let written = writer.to_position();
+
+        let capabilities = read_peer_capabilities(&buffer[..written]).expect("valid settings");
+        assert!(capabilities.supports_web_transport());
+        // 可否には本数が無いので、いちばん少ない見積もりを採る。
+        assert_eq!(capabilities.max_sessions, 1);
+    }
+
+    #[test]
+    fn prefers_the_declared_count_over_the_old_boolean() {
+        let entries = [
+            (settings::ENABLE_CONNECT_PROTOCOL, 1),
+            (settings::ENABLE_WEBTRANSPORT, 1),
+            (settings::WEBTRANSPORT_MAX_SESSIONS, 8),
+        ];
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_settings(&entries, &mut writer).expect("room");
+        let written = writer.to_position();
+
+        let capabilities = read_peer_capabilities(&buffer[..written]).expect("valid settings");
+        assert_eq!(capabilities.max_sessions, 8);
     }
 
     #[test]

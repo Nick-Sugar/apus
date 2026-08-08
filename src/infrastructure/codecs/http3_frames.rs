@@ -39,6 +39,13 @@ pub mod settings {
     pub const H3_DATAGRAM: u64 = 0x33;
     /// 受け入れる WebTransport セッション数 (draft-ietf-webtrans-http3 §3.1)。
     pub const WEBTRANSPORT_MAX_SESSIONS: u64 = 0xc671_706a;
+    /// WebTransport の有効化 (draft-ietf-webtrans-http3-02 §3.1)。
+    ///
+    /// 数ではなく可否だけを表す古い形。**現行のブラウザはこちらしか出さない。**
+    /// 実測 (Chromium 141) では `WEBTRANSPORT_MAX_SESSIONS` を送っても受け取っても
+    /// おらず、これが無い相手を「WebTransport 非対応」と判断して
+    /// `ERR_METHOD_NOT_SUPPORTED` で打ち切る。両方出すのが唯一通る道。
+    pub const ENABLE_WEBTRANSPORT: u64 = 0x2b60_3742;
 }
 
 /// 一方向ストリームの種別 (RFC 9114 §6.2 と各拡張)。

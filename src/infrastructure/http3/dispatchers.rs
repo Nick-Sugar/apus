@@ -38,12 +38,21 @@ use tokio::sync::mpsc;
 /// こちらのメモリを相手が自由に消費できるため。
 pub const MAX_PENDING_STREAMS: usize = 32;
 
+/// セッション 1 つが溜められるデータグラムの数。
+///
+/// **ここだけは上限が要る。** 応用が `read_datagram` を呼ばない間、相手は送るだけで
+/// こちらのメモリを伸ばせる。quinn の受信バッファは有界だが、駆動役がそこから
+/// 吸い出して積むので効かない。データグラムは元々到達を保証しないので、溢れたら
+/// 捨てるのが筋。ストリームの 2 本は QUIC の同時ストリーム上限で頭打ちになる
+/// (受け取っても閉じるまで枠は空かない)。
+pub const MAX_QUEUED_DATAGRAMS: usize = 64;
+
 /// 双方向ストリームの組。
 pub type BidirectionalStream = (quinn::SendStream, quinn::RecvStream);
 
 /// セッション 1 つぶんの受信キュー (送る側)。
 struct SessionInbox {
-    datagrams: mpsc::UnboundedSender<Vec<u8>>,
+    datagrams: mpsc::Sender<Vec<u8>>,
     bidirectional: mpsc::UnboundedSender<BidirectionalStream>,
     unidirectional: mpsc::UnboundedSender<quinn::RecvStream>,
 }
@@ -51,8 +60,8 @@ struct SessionInbox {
 /// セッション 1 つぶんの受信キュー (受け取る側)。
 #[derive(Debug)]
 pub struct SessionInboxReader {
-    /// このセッション宛のデータグラム。
-    pub datagrams: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// このセッション宛のデータグラム。溢れたぶんは届かない。
+    pub datagrams: mpsc::Receiver<Vec<u8>>,
     /// このセッションに属する双方向ストリーム。
     pub bidirectional: mpsc::UnboundedReceiver<BidirectionalStream>,
     /// このセッションに属する単方向ストリーム。
@@ -109,7 +118,7 @@ impl Dispatcher {
     ///
     /// 登録より前に届いて保留されていたストリームは、ここでまとめて流し込む。
     pub fn register(&self, session_id: SessionId) -> SessionInboxReader {
-        let (datagram_sender, datagrams) = mpsc::unbounded_channel();
+        let (datagram_sender, datagrams) = mpsc::channel(MAX_QUEUED_DATAGRAMS);
         let (bidirectional_sender, bidirectional) = mpsc::unbounded_channel();
         let (unidirectional_sender, unidirectional) = mpsc::unbounded_channel();
         let inbox = SessionInbox {
@@ -179,7 +188,11 @@ impl Dispatcher {
         }
     }
 
-    /// データグラムを宛先へ配る。宛先が無ければ捨てる。
+    /// データグラムを宛先へ配る。宛先が無いか、溜まりすぎていれば捨てる。
+    ///
+    /// 待たずに捨てるのが要点。ここで待つと駆動役が止まり、他のセッション宛や
+    /// ストリームの受け取りまで巻き添えになる。捨てても仕様の範囲内で、
+    /// データグラムは元々落ちるもの (RFC 9221)。
     fn deliver_datagram(&self, session_id: SessionId, payload: Vec<u8>) {
         let Ok(routes) = self.routes.lock() else {
             return;
@@ -187,7 +200,7 @@ impl Dispatcher {
         let Some(inbox) = routes.inboxes.get(&session_id) else {
             return;
         };
-        let _ = inbox.datagrams.send(payload);
+        let _ = inbox.datagrams.try_send(payload);
     }
 
     /// HTTP リクエストを運ぶ双方向ストリームをサーバ側の受け口へ渡す。
@@ -272,10 +285,14 @@ fn park_pending(routes: &mut Routes, stream: PendingStream) {
     push_bounded(&mut routes.pending, stream, MAX_PENDING_STREAMS);
 }
 
-/// 上限を超えたら最も古いものを捨てて積む。
+/// 上限に達していたら**新しいほうを**捨てる。
+///
+/// 古いほうを捨てると、存在しないセッション宛を上限ぶん送るだけで、先に届いていた
+/// 正当な保留分を押し出せる。溢れさせるのは相手の自由なので、追い出せる側に
+/// 回してはならない。
 fn push_bounded<T>(queue: &mut Vec<T>, item: T, limit: usize) {
     if queue.len() >= limit {
-        queue.remove(0);
+        return;
     }
     queue.push(item);
 }
@@ -498,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_a_bounded_queue_and_drops_the_oldest() {
+    fn caps_a_bounded_queue_and_drops_the_newest() {
         // 保留の上限そのもの。積み過ぎは、存在しないセッション宛のストリームを
         // 送り続けるだけでこちらの資源を握られる経路になる。
         let mut queue = Vec::new();
@@ -506,9 +523,11 @@ mod tests {
             push_bounded(&mut queue, value, MAX_PENDING_STREAMS);
         }
         assert_eq!(queue.len(), MAX_PENDING_STREAMS);
-        // 古いものから捨てるので、先頭は 3 になっている。
-        assert_eq!(queue[0], 3);
-        assert_eq!(queue[MAX_PENDING_STREAMS - 1], MAX_PENDING_STREAMS + 2);
+        // **先に届いたものを残す。** 古いほうを捨てると、上限ぶん送りつけるだけで
+        // 正当な保留分を押し出せる。溢れさせるのは相手の自由なので、押し出せる
+        // 側に回してはならない。
+        assert_eq!(queue[0], 0, "the first arrival must survive the flood");
+        assert_eq!(queue[MAX_PENDING_STREAMS - 1], MAX_PENDING_STREAMS - 1);
     }
 
     #[test]

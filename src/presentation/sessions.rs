@@ -91,8 +91,8 @@ pub struct Session {
     watcher: JoinHandle<()>,
 }
 
-/// このセッション宛のデータグラムを待つ受け口。
-type DatagramInbox = tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>;
+/// このセッション宛のデータグラムを待つ受け口。溢れたぶんは届かない。
+type DatagramInbox = tokio::sync::mpsc::Receiver<Vec<u8>>;
 
 /// 相手が開いた双方向ストリームを待つ受け口。
 type BidirectionalInbox = tokio::sync::mpsc::UnboundedReceiver<BidirectionalStream>;

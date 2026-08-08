@@ -46,6 +46,14 @@ const AUTHORITY: &str = "127.0.0.1:4433";
 /// 受け入れる経路。これ以外は 404 で断る。
 const PATH: &str = "/echo";
 
+/// 接続を許すオリジンの接頭辞。
+///
+/// **照合しないと任意のページから繋がれる。** WebTransport にプリフライトは無く、
+/// 同一オリジンポリシーも掛からないので、悪意あるページが利用者のブラウザを
+/// 踏み台にできる。ここは Next.js の開発サーバが名乗る形に合わせてある。
+/// ポートは起動ごとに変わるので接頭辞で見る。
+const ALLOWED_ORIGINS: [&str; 2] = ["http://localhost:", "http://127.0.0.1:"];
+
 /// 指紋の書き出し先。Next.js の `public/` に置くと `/certificate.json` で取れる。
 ///
 /// クレートの位置から組み立てる。相対パスにすると起動したディレクトリで
@@ -170,10 +178,26 @@ async fn route_request(incoming: IncomingSession) {
         let _ = incoming.reject(404).await;
         return;
     }
+    if !accepts_origin(request.origin.as_deref()) {
+        println!("refused      origin {:?}", request.origin);
+        let _ = incoming.reject(403).await;
+        return;
+    }
     match incoming.accept().await {
         Ok(session) => drop(tokio::spawn(serve_session(Arc::new(session)))),
         Err(error) => eprintln!("accept failed: {error}"),
     }
+}
+
+/// 名乗ってきたオリジンを許すかどうかを決める。
+///
+/// `origin` が無い相手はブラウザではない。この例はブラウザ相手なので断る。
+/// ブラウザ以外も受けるサーバなら、ここは方針次第で変わる。
+fn accepts_origin(origin: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        return false;
+    };
+    ALLOWED_ORIGINS.iter().any(|allowed| origin.starts_with(allowed))
 }
 
 /// 1 つのセッションで 3 つの経路を並行にエコーする。

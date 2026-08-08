@@ -76,13 +76,19 @@
 //! let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
 //!
 //! while let Some(connection) = server.accept().await {
-//!     let connection = connection?;
+//!     // 初期化に失敗した接続で待ち受けを終わらせない。
+//!     let Ok(connection) = connection else { continue };
 //!     // 1 本の接続に複数のセッションが載る。
 //!     tokio::spawn(async move {
 //!         while let Ok(incoming) = connection.accept_session().await {
 //!             // 受け入れる前に `:path` や `origin` を見て判断できる。
 //!             if incoming.peek_request().path != "/echo" {
 //!                 let _ = incoming.reject(404).await;
+//!                 continue;
+//!             }
+//!             // `origin` の照合は省けない。しないと任意のページから繋がれる。
+//!             if incoming.peek_request().origin.as_deref() != Some("https://example.com") {
+//!                 let _ = incoming.reject(403).await;
 //!                 continue;
 //!             }
 //!             let Ok(session) = incoming.accept().await else { continue };

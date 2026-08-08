@@ -28,6 +28,12 @@ pub const PROTOCOL: &str = "webtransport";
 /// クライアントが同時に開けるセッション数の既定値。
 pub const DEFAULT_MAX_SESSIONS: u64 = 1;
 
+/// SETTINGS で受け取る項目数の上限。
+///
+/// 重複を見つけるには見たものを覚える必要がある。覚える量を相手に決めさせない
+/// ため、ここで頭を打つ。既知の設定は 6 つ、GREASE が数個混じっても足りる。
+const MAX_SETTINGS_ENTRIES: usize = 32;
+
 /// 相手の SETTINGS から読み取った対応状況。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PeerCapabilities {
@@ -95,8 +101,18 @@ pub fn write_client_settings(
 pub fn read_peer_capabilities(entries: &[u8]) -> Result<PeerCapabilities> {
     let mut capabilities = PeerCapabilities::default();
     let mut enables_web_transport = false;
+    let mut seen: Vec<u64> = Vec::new();
     for entry in iterate_settings(entries) {
         let (identifier, value) = entry?;
+        // 同じ識別子が 2 度出るのは接続エラー (RFC 9114 §7.2.4.1)。後勝ちで
+        // 上書きすると、相手は同じフレームの中でこちらの解釈をずらせる。
+        if seen.contains(&identifier) {
+            return Err(Error::Http3(Http3ErrorCode::SettingsError));
+        }
+        if seen.len() >= MAX_SETTINGS_ENTRIES {
+            return Err(Error::Http3(Http3ErrorCode::SettingsError));
+        }
+        seen.push(identifier);
         match identifier {
             settings::ENABLE_CONNECT_PROTOCOL => capabilities.accepts_extended_connect = value == 1,
             settings::H3_DATAGRAM => capabilities.accepts_datagrams = value == 1,
@@ -259,6 +275,46 @@ mod tests {
 
         let capabilities = read_peer_capabilities(&buffer[..written]).expect("valid settings");
         assert_eq!(capabilities.max_sessions, 8);
+    }
+
+    #[test]
+    fn rejects_a_settings_frame_that_repeats_an_identifier() {
+        // RFC 9114 §7.2.4.1。後勝ちで上書きすると、相手は 1 フレームの中で
+        // こちらの解釈をずらせる。
+        let entries = [
+            (settings::H3_DATAGRAM, 1),
+            (settings::WEBTRANSPORT_MAX_SESSIONS, 8),
+            (settings::H3_DATAGRAM, 0),
+        ];
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_settings(&entries, &mut writer).expect("room");
+        let written = writer.to_position();
+
+        assert!(matches!(
+            read_peer_capabilities(&buffer[..written]),
+            Err(Error::Http3(Http3ErrorCode::SettingsError))
+        ));
+    }
+
+    #[test]
+    fn refuses_to_remember_an_unbounded_number_of_settings() {
+        // 重複を見つけるには見たものを覚える必要がある。覚える量は相手に
+        // 決めさせない。GREASE を並べるだけで確保を伸ばされないこと。
+        let mut payload = Vec::new();
+        let mut writer_buffer = [0u8; 1024];
+        let mut writer = Writer::new(&mut writer_buffer);
+        for index in 0..(MAX_SETTINGS_ENTRIES as u64 + 2) {
+            // 予約されていない識別子を毎回変えて並べる。
+            payload.push((0x21 + index * 0x1f, 0));
+        }
+        encode_settings(&payload, &mut writer).expect("room");
+        let written = writer.to_position();
+
+        assert!(matches!(
+            read_peer_capabilities(&writer_buffer[..written]),
+            Err(Error::Http3(Http3ErrorCode::SettingsError))
+        ));
     }
 
     #[test]

@@ -37,7 +37,13 @@ pub mod settings {
     pub const ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
     /// HTTP Datagram の有効化 (RFC 9297 §2.1.1)。
     pub const H3_DATAGRAM: u64 = 0x33;
-    /// 受け入れる WebTransport セッション数 (draft-ietf-webtrans-http3 §3.1)。
+    /// 受け入れる WebTransport セッション数。
+    ///
+    /// draft-ietf-webtrans-http3 の -07 から -13 頃の形。**draft-16 には無い。**
+    /// -16 §5.2 は同時セッション数を SETTINGS ではなく `H3_REQUEST_REJECTED` と
+    /// HTTP 429 で絞る形に変えている (本クレートのサーバは 429 を返すので、
+    /// そちらの求めるところは満たしている)。出し続けているのは、途中の版を
+    /// 実装した相手と話せなくする理由がないため。
     pub const WEBTRANSPORT_MAX_SESSIONS: u64 = 0xc671_706a;
     /// WebTransport の有効化 (draft-ietf-webtrans-http3-02 §3.1)。
     ///
@@ -45,6 +51,9 @@ pub mod settings {
     /// 実測 (Chromium 141) では `WEBTRANSPORT_MAX_SESSIONS` を送っても受け取っても
     /// おらず、これが無い相手を「WebTransport 非対応」と判断して
     /// `ERR_METHOD_NOT_SUPPORTED` で打ち切る。両方出すのが唯一通る道。
+    ///
+    /// draft-16 §9.2 はさらに別の `SETTINGS_WT_ENABLED` (0x2c7cf000) を登録して
+    /// いるが、実測したブラウザはまだ出さない。出す相手が現れたら足す。
     pub const ENABLE_WEBTRANSPORT: u64 = 0x2b60_3742;
 }
 

@@ -32,7 +32,7 @@ quinn は HTTP/3 を持たない。QUIC トランスポートまでで止まる�
 | RFC 9204 | QPACK (静的テーブルのみ) |
 | RFC 9220 | HTTP/3 の拡張 CONNECT |
 | RFC 9297 | HTTP Datagrams と Capsule Protocol |
-| draft-ietf-webtrans-http3 | WebTransport over HTTP/3 |
+| draft-ietf-webtrans-http3-16 | WebTransport over HTTP/3 (Internet-Draft) |
 | W3C WebTransport | ブラウザ API のセマンティクス |
 
 ---
@@ -168,40 +168,57 @@ session.close(0, "done").await?;
 
 ### 段階的に終わる
 
-畳む単位が 2 つある。**取り違えるとブラウザのセッションが落ちる。**
+畳む単位が 2 つある。効く範囲が違う。
 
 | したいこと | 使うもの | 効く範囲 |
 |------------|----------|----------|
-| このセッションを終わらせたい | `Session::send_drain` | セッション 1 本 |
-| この接続で新しいセッションを受けたくない | `WebTransportConnection::send_goaway` | 接続全体 |
+| このセッションだけ終わらせたい | `Session::send_drain` | セッション 1 本 |
+| 接続全体を畳みたい | `WebTransportConnection::send_goaway` | 接続全体 |
+
+**`WT_DRAIN_SESSION`** (draft-ietf-webtrans-http3-16 §4.7) はそのセッション 1 本に
+しか効かない。同じ接続の他のセッションには何も起きない。
 
 ```rust
-// 1 本だけ畳む。相手はそのまま使い続けてよい。
 session.send_drain().await?;
 // 相手側では
-if session.is_draining() { /* 片付けてから close */ }
+if session.is_draining() { /* 新しく増やすのをやめ、片付けてから close */ }
 ```
 
+**`GOAWAY`** (RFC 9114 §5.2) は HTTP/3 接続全体の段階的終了。相手はこの接続で
+新しい WebTransport セッションを開けなくなり、同じ相手と新しく張るには別の
+HTTP/3 接続を開かなければならない (draft §4.7)。既にあるセッションへは
+「接続の終了が始まった」という通知にもなる。
+
 ```rust
-// 接続ごと畳む。以後の CONNECT は H3_REQUEST_REJECTED で流す。
-connection.send_goaway().await?;
-// 手持ちのセッションが終わるのを待ってから
+connection.send_goaway().await?;   // 1 段階目: 新しい要求を作るな
+// 飛んでいる途中のものが届くのを待ってから
+connection.send_goaway().await?;   // 2 段階目: 実際に処理する範囲
 connection.close(0, b"bye");
 ```
 
-**ブラウザ相手に GOAWAY を使うと、既存のセッションも巻き添えになる。** 仕様上は
-「新しいセッションを開くな」でしかない (draft-ietf-webtrans-http3 §5) が、実測した
-Chromium 141 では受け取った直後に双方向ストリームを開けなくなり、セッションごと
-落ちた。1 本だけ畳みたいなら予告を使うこと。draft も同じ使い分けを勧めている。
+RFC 9114 §5.2 の手順どおり、1 回目は取りうる最大値 (サーバ 2^62-4) を出す。
+これは「新しい要求を作るな」とだけ伝える段で、2 回目で実際の範囲を通知する。
+識別子は決して増えない — 増やすのは `H3_ID_ERROR` にあたる違反。クライアントが
+出すのはプッシュ ID で、本クレートはプッシュを 1 つも受け取らないので 0 で確定。
 
-GOAWAY の識別子は RFC 9114 §5.2 が段階的終了に勧める最大値を出す。実ストリームの
-ID を名指しすると、WebTransport では相手のデータ用ストリームと ID 空間を取り合う。
-「新しく開くな」は識別子の大小ではなく GOAWAY を受け取ったこと自体が伝える。
-クライアントが出すのはプッシュ ID で、本クレートはプッシュを扱わないので 0。
+通知した範囲より後の要求は応答を書かず `H3_REQUEST_REJECTED` で流す。RFC 9114
+§4.1.1 の「拒否された要求は送らなかったものとして扱え、後で再試行できる」に
+のせるため。受け取る側は `peek_goaway` で見え、以後 `open_session` は
+`Error::Closed` を返す。
 
-何度呼んでもよい。識別子は決して増えない — 増やすのは `H3_ID_ERROR` にあたる
-違反で、相手は接続ごと落としてよい。受け取る側は `peek_goaway` で見え、以後
-`open_session` は `Error::Closed` を返す。
+#### 仕様と実測を分ける
+
+draft §4.7 は、GOAWAY でも `WT_DRAIN_SESSION` でも、その後に既にあるセッションを
+**使い続けてよい (MAY)** としている。新しい WebTransport ストリームを開いてよいし、
+データグラムを送ってよい。**MAY なので、続けないことも仕様の範囲内。**
+
+実測した Chromium 141 は続けなかった。サーバから GOAWAY を送った直後、ブラウザは
+双方向ストリームを開けなくなり、既にあるセッションごと終了した。識別子を最大値に
+しても同じだったので、**識別子の値が原因ではない**。
+
+したがって、1 本だけ畳むつもりで GOAWAY を使うと相手次第で結果が変わる。
+1 本なら `send_drain` を使うこと。`sample/` のサーバは毎回予告を送っていて、
+その状態で 7 経路すべてが通る。
 
 ### 型の層
 
@@ -318,7 +335,28 @@ quinn の既定はアイドルタイムアウト 30 秒・生存確認なしで�
 cargo test
 ```
 
-215 テスト (単体 169 + 結合 42 + doc 4)。結合テストは 3 系統ある。
+216 テスト (単体 169 + 結合 43 + doc 4)。結合テストは 3 系統ある。
+
+WebTransport over HTTP/3 はまだ Internet-Draft なので、参照した版を明記している。
+節番号も規範語も版で動くため、単に「draft」とは書かない。
+
+### どの版に追従しているか
+
+**ワイヤに出す SETTINGS は、実際のブラウザが読む版に合わせてある。** draft-16 とは
+一致しない。一致させると今日のブラウザと通信できなくなる。
+
+| 出しているもの | 由来 | draft-16 では |
+|----------------|------|---------------|
+| `ENABLE_WEBTRANSPORT` 0x2b603742 | draft-02 §3.1 | 別名の `SETTINGS_WT_ENABLED` 0x2c7cf000 (§9.2) |
+| `WEBTRANSPORT_MAX_SESSIONS` 0xc671706a | -07〜-13 頃 | **無い。** §5.2 は 429 と `H3_REQUEST_REJECTED` で絞る |
+
+実測した Chromium 141 が送るのは `ENABLE_WEBTRANSPORT` だけ。`SETTINGS_WT_ENABLED`
+も `WEBTRANSPORT_MAX_SESSIONS` も送ってこない。なお本クレートのサーバは上限超過に
+429 を返すので、draft-16 §5.2 が求めるところは既に満たしている。
+
+終了まわり (終了カプセル、終了予告、GOAWAY との関係) は draft-16 §6 / §4.7 と
+一致している。カプセルの名前は -16 で `WT_CLOSE_SESSION` / `WT_DRAIN_SESSION` に
+変わったが、値は同じ。公開名は改名だけのためには変えていない。
 
 `cargo audit` を [.github/workflows/audit.yml](.github/workflows/audit.yml) で
 週次と push のたびに回す。依存を更新していなくても勧告のほうが後から出るので、
@@ -347,10 +385,12 @@ push のときだけでは動きの止まった時期に気づけない。
   消えた場合の両方。終わらないと、応用が書く受信ループがセッションごとに残る
 - **`Arc<Session>` から閉じられるか。** 受信を待たせたまま別のタスクから閉じ、
   待っていた側も畳まれること。二重に閉じてもカプセルが 1 度しか出ないこと
-- **GOAWAY の後に新しいセッションを開けないか。** 何度送っても識別子が増えないこと、
-  クライアント側は 0 (プッシュ ID) を出すこと
+- **GOAWAY の後に新しいセッションを開けないか。** 1 回目が最大値、2 回目で実際の
+  範囲に絞られること、以後も増えないこと、クライアント側は 0 を出すこと
 - **終了予告がセッションを終わらせないこと。** 予告のあとも通信でき、その後の
   終了カプセルもきちんと読めること
+- **知らないカプセルを読み飛ばせるか。** 読み取り上限より大きい値のものを前後に
+  挟んでも、その先の終了カプセルが読めること
 
 **[tests/browser_shaped_requests.rs](tests/browser_shaped_requests.rs)** — **手書きの
 ブラウザ相当クライアント**を本クレートのサーバにぶつける。自前クライアントが選ばない

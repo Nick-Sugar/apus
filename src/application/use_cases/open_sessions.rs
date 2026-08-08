@@ -22,7 +22,7 @@ use crate::infrastructure::codecs::qpack::{
     find_status, static_indexes,
 };
 
-/// WebTransport の `:protocol` 値 (draft-ietf-webtrans-http3 §3.3)。
+/// WebTransport の `:protocol` 値 (draft-ietf-webtrans-http3-16 §3.2)。
 pub const PROTOCOL: &str = "webtransport";
 
 /// クライアントが同時に開けるセッション数の既定値。

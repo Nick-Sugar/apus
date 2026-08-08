@@ -2,7 +2,7 @@
 //!
 //! WebTransport のセッションは、クライアントが開いた双方向ストリーム上の
 //! `:method = CONNECT` / `:protocol = webtransport` から始まる
-//! (draft-ietf-webtrans-http3 §3.3)。そのストリーム ID がそのままセッション ID になり、
+//! (draft-ietf-webtrans-http3-16 §3.2)。そのストリーム ID がそのままセッション ID になり、
 //! ストリームはセッションが終わるまで開いたままになる。
 
 use crate::application::use_cases::open_sessions::SessionRequest;

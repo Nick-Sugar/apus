@@ -42,7 +42,18 @@ enum Behaviour {
     SendsGoAway,
     /// 知らない型 (GREASE) の単方向ストリームを開く。
     OpensGreaseStream,
+    /// CONNECT ストリームに、知らないカプセルを挟んでから終了カプセルを書く。
+    BuriesTheCloseUnderUnknownCapsules,
 }
+
+/// 知らないカプセル型 (GREASE, `0x1f * 11 + 0x21`)。
+const GREASE_CAPSULE: u64 = 0x1f * 11 + 0x21;
+
+/// 知らないカプセルに載せる値の長さ。
+///
+/// 終了カプセルの読み取り上限 (4 KiB) より大きく取る。長さを理由に打ち切ると
+/// RFC 9297 §3.2 の「読み飛ばして次を解く」に反することを、ここで押さえる。
+const GREASE_CAPSULE_LEN: usize = 8 * 1024;
 
 /// 立ち上げたテストサーバ。
 struct TestServer {
@@ -150,10 +161,41 @@ async fn serve_connection(connection: quinn::Connection, behaviour: Behaviour) {
     if behaviour == Behaviour::OpensGreaseStream {
         tokio::spawn(open_grease_stream(connection.clone()));
     }
+    if behaviour == Behaviour::BuriesTheCloseUnderUnknownCapsules {
+        send.write_all(&build_buried_close()).await.expect("can write");
+        let _ = send.finish();
+    }
     // 制御ストリームは接続が続く限り開いたままにする。
     let held = control_send;
     echo_forever(connection, receive).await;
     drop(held);
+}
+
+/// 知らないカプセルで挟んだ終了カプセルを組み立てる。
+///
+/// 前後に読み飛ばすべきものを置き、終了カプセルがその先でも読めることを見る。
+fn build_buried_close() -> Vec<u8> {
+    let mut stream = Vec::new();
+    stream.extend(build_capsule(GREASE_CAPSULE, &vec![0xa5; GREASE_CAPSULE_LEN]));
+    stream.extend(build_capsule(GREASE_CAPSULE, &[]));
+
+    let mut close_value = 9u32.to_be_bytes().to_vec();
+    close_value.extend_from_slice(b"buried");
+    stream.extend(build_capsule(0x2843, &close_value));
+    stream
+}
+
+/// カプセルを 1 つ組み立てる (型、長さ、値)。
+fn build_capsule(capsule_type: u64, value: &[u8]) -> Vec<u8> {
+    let mut buffer = [0u8; 16];
+    let mut writer = Writer::new(&mut buffer);
+    writer.write_var_int_from(capsule_type).expect("room");
+    writer.write_var_int_from(value.len() as u64).expect("room");
+    let written = writer.to_position();
+
+    let mut capsule = buffer[..written].to_vec();
+    capsule.extend_from_slice(value);
+    capsule
 }
 
 /// 知らない型の単方向ストリームを開き、相手が読み取りを中止するのを待つ。
@@ -430,6 +472,22 @@ async fn stops_reading_a_stream_type_it_does_not_know() {
     }
     // H3_STREAM_CREATION_ERROR = 0x0103。
     assert_eq!(GREASE_STOP_CODE.load(Ordering::SeqCst), 0x0103);
+}
+
+#[tokio::test]
+async fn skips_unknown_capsules_and_still_reads_the_close() {
+    // RFC 9297 §3.2 は、知らない型のカプセルを黙って捨て、読み飛ばして次を解く
+    // ことを MUST として求める。長さが読み取り上限より大きくても同じ。打ち切ると
+    // その先の終了カプセルが読めなくなる。
+    let server = TestServer::start(Behaviour::BuriesTheCloseUnderUnknownCapsules);
+    let session = connect_to(&server).await;
+
+    let info = tokio::time::timeout(DEADLINE, session.wait_closed())
+        .await
+        .expect("the close arrives within the deadline")
+        .expect("the buried close capsule is readable");
+    assert_eq!(info.code, 9);
+    assert_eq!(info.to_reason(), "buried");
 }
 
 #[tokio::test]

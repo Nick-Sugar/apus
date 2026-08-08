@@ -85,9 +85,11 @@ impl Drop for ReservedSlot {
 
 /// GOAWAY より後に来た要求を打ち切る。
 ///
-/// 応答は書かない。RFC 9114 §5.2 は「明示的に取り消す」ことを求めており、
-/// `H3_REQUEST_REJECTED` で流すと、クライアントは別の接続で試し直してよいと
-/// 分かる。応答を書くと「処理した」ことになってしまう。
+/// 応答は書かない。RFC 9114 §5.2 は識別子以上の要求を明示的に取り消すことを
+/// 求め、§4.1.1 は「クライアントは、サーバに拒否された要求をそもそも送らなかった
+/// ものとして扱え、後で再試行できる」と述べる。`H3_REQUEST_REJECTED` はその
+/// 「処理していない」を伝える符号。応答を書くと処理したことになり、再試行して
+/// よいかどうかが伝わらない。
 fn cancel_request(send: &mut quinn::SendStream, receive: &mut quinn::RecvStream) {
     let code = quinn::VarInt::from_u64(Http3ErrorCode::RequestRejected.to_u64())
         .unwrap_or(quinn::VarInt::from_u32(0));
@@ -139,31 +141,26 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// GOAWAY フレームを組み立てる作業バッファの大きさ。
 const GOAWAY_BUFFER_LEN: usize = 16;
 
-/// サーバが段階的終了で通知する識別子 (RFC 9114 §5.2 が勧める最大値)。
+/// サーバが段階的終了の 1 段階目に通知する識別子。
 ///
-/// 素直に考えると「最後に受け取った要求の 1 つ先」を出したくなる。通知した値
-/// **以上**が拒否対象なので、そうすれば処理中のものを巻き込まずに済む。
-///
-/// **WebTransport ではそれが相手のデータ用ストリームを踏む。** クライアント開始の
-/// 双方向ストリームは、拡張 CONNECT にもセッションのデータにも使われ、ID 空間を
-/// 共有している。次に使う予定の ID を名指しすると、相手はデータ用にその ID を
-/// 取れなくなる。実測 (Chromium 141) では、GOAWAY を受けた直後に双方向ストリームを
-/// 開こうとして接続ごと落ちた。
-///
-/// 最大値ならどの実ストリームとも衝突しない。「新しく開くな」は識別子の大小では
-/// なく GOAWAY を受け取ったこと自体が伝える (draft-ietf-webtrans-http3 §5)。
-pub const SERVER_GOAWAY_IDENTIFIER: u64 = (1 << 62) - 4;
+/// RFC 9114 §5.2 が定める手順そのもの。「段階的に終了しようとしている端点は、
+/// 取りうる最大値 (サーバは 2^62-4、クライアントは 2^62-1) を入れた GOAWAY を
+/// 送ってよい。これにより相手は新しい要求やプッシュの作成をやめる」。
+/// 飛んでいる途中の要求が届くのを待ってから、2 段階目で実際に処理する範囲を
+/// 通知する。
+pub const SERVER_GOAWAY_MAXIMUM: u64 = (1 << 62) - 4;
 
-/// クライアントが段階的終了で通知する識別子。
+/// クライアントが通知する識別子。
 ///
-/// クライアントが出すのはプッシュ ID。本クレートはサーバプッシュを扱わないので、
-/// 「1 つも受け取らない」を意味する 0 が正しい。要求 ID を出してはならない。
+/// クライアントが出すのはプッシュ ID。本クレートはサーバプッシュを 1 つも
+/// 受け取らないので、範囲は最初から確定していて 0 でよい。2 段階に分ける理由が
+/// ない。要求 ID を出してはならない。
 pub const CLIENT_GOAWAY_IDENTIFIER: u64 = 0;
 
 // 通知する識別子は可変長整数に収まらなければならない (RFC 9000 §16)。
-const _: () = assert!(SERVER_GOAWAY_IDENTIFIER < (1 << 62));
+const _: () = assert!(SERVER_GOAWAY_MAXIMUM < (1 << 62));
 // クライアント開始の双方向ストリーム ID は 4 の倍数 (RFC 9000 §2.1)。
-const _: () = assert!(SERVER_GOAWAY_IDENTIFIER % 4 == 0);
+const _: () = assert!(SERVER_GOAWAY_MAXIMUM % 4 == 0);
 
 impl WebTransportConnection {
     /// クライアントとして HTTP/3 を確立する。
@@ -339,23 +336,31 @@ impl WebTransportConnection {
         Ok(stream)
     }
 
-    /// 段階的終了を告げる (RFC 9114 §5.2)。
+    /// HTTP/3 接続全体の段階的終了を告げる (RFC 9114 §5.2)。
     ///
-    /// 以後、相手が新しく開いたセッションは受け付けない。**既にあるセッションは
-    /// そのまま続き、QUIC 接続も閉じない。** いつ閉じるかは呼び出し側が決める。
+    /// 効くのは接続全体で、セッション 1 本ではない。相手はこの接続で新しい
+    /// WebTransport セッションを開けなくなり、同じ相手と新しくセッションを張るには
+    /// 別の HTTP/3 接続を開かなければならない (draft-ietf-webtrans-http3-16 §4.7)。
+    /// 既にあるセッションへは「接続の終了が始まった」という通知にもなる。
     ///
-    /// 何度呼んでもよい。通知する識別子は決して増えない。増やすのは
-    /// `H3_ID_ERROR` にあたる違反で、相手は接続ごと落としてよい。
+    /// QUIC 接続は閉じない。いつ閉じるかは呼び出し側が決める。
     ///
-    /// サーバが通知するのはクライアント開始の双方向ストリーム ID。クライアントが
-    /// 通知するのはプッシュ ID で、本クレートはプッシュを扱わないので常に 0
-    /// (「1 つも受け取らない」) になる。
+    /// **セッションを 1 本だけ畳みたいなら [`Session::send_drain`]。** 同 §4.7 は
+    /// GOAWAY を受けた後も既にあるセッションを使い続けてよい (MAY) としているが、
+    /// 続けることを要求してはいない。実測した Chromium 141 は続けず、GOAWAY の
+    /// 直後にセッションごと終了した。どちらも仕様の範囲内なので、1 本だけ畳む
+    /// つもりで GOAWAY を使うと相手次第で結果が変わる。
+    ///
+    /// # 2 段階で送る
+    ///
+    /// サーバの 1 回目は [`SERVER_GOAWAY_MAXIMUM`]。これは「新しい要求を作るな」と
+    /// だけ伝える段で、飛んでいる途中のものはまだ受け取る。2 回目以降で実際に
+    /// 処理する範囲を通知する。何度呼んでもよく、識別子は決して増えない
+    /// (増やすのは `H3_ID_ERROR` にあたる違反)。
+    ///
+    /// [`Session::send_drain`]: crate::presentation::sessions::Session::send_drain
     pub async fn send_goaway(&self) -> Result<()> {
-        let identifier = if self.inner.requests.is_some() {
-            SERVER_GOAWAY_IDENTIFIER
-        } else {
-            CLIENT_GOAWAY_IDENTIFIER
-        };
+        let identifier = self.to_next_goaway_identifier();
         self.draw_the_line();
         // 先に記録する。書き込みが途中で失敗しても、以後の判定が揺れないように。
         self.inner.goaway_sent.store(identifier, Ordering::Relaxed);
@@ -370,11 +375,28 @@ impl WebTransportConnection {
         Ok(())
     }
 
+    /// 次に通知する識別子を決める (RFC 9114 §5.2)。
+    ///
+    /// サーバの 1 回目は最大値。2 回目以降は実際の境目を出し、前回値を上回らせない。
+    /// クライアントはプッシュ ID で、最初から確定している。
+    fn to_next_goaway_identifier(&self) -> u64 {
+        if self.inner.requests.is_none() {
+            return CLIENT_GOAWAY_IDENTIFIER;
+        }
+        let previous = self.inner.goaway_sent.load(Ordering::Relaxed);
+        if previous == NOT_SENT {
+            return SERVER_GOAWAY_MAXIMUM;
+        }
+        self.inner.next_rejected.load(Ordering::Relaxed).min(previous)
+    }
+
     /// ここから先の要求は受けない、という線を引く。
     ///
-    /// 線は要求 ID で持つ。ワイヤに出す識別子とは別。相手には最大値を通知する
-    /// ([`SERVER_GOAWAY_IDENTIFIER`] の説明を参照) が、こちらが実際に断る境目は
-    /// 「GOAWAY を出した時点で受け取っていた要求の 1 つ先」になる。
+    /// 線は要求 ID で持つ。ワイヤに出す識別子とは別で、1 回目に最大値を通知した
+    /// 時点でも、こちらは「GOAWAY を出した時点で受け取っていた要求の 1 つ先」から
+    /// 断る。通知より厳しくなるが、断るときは処理していないと伝えるので
+    /// (`H3_REQUEST_REJECTED`)、相手は別の接続で試し直せる。RFC 9114 §4.1.1 は
+    /// 「拒否された要求は送らなかったものとして扱える」と述べている。
     ///
     /// 線は一度引いたら動かさない。後から来た要求で緩めると、断ると言った相手を
     /// 受け入れてしまう。

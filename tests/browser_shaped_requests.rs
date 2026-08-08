@@ -523,8 +523,8 @@ async fn cancels_a_request_that_arrives_after_goaway() {
     assert!(session.is_ready(), "the session opened before the goaway survives");
     assert_eq!(
         connection.peek_goaway_sent(),
-        Some(rustport::presentation::connections::SERVER_GOAWAY_IDENTIFIER),
-        "the wire identifier must not name a stream the peer still needs"
+        Some(rustport::presentation::connections::SERVER_GOAWAY_MAXIMUM),
+        "the first goaway is the maximum, per RFC 9114 section 5.2"
     );
 }
 

@@ -64,6 +64,9 @@ const SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
 /// 4 ビット前置には収まらないので継続バイトを伴う。ブラウザはこの索引で送る。
 const ORIGIN_STATIC_INDEX: u64 = 90;
 
+/// 受け付けない要求を流すときのエラーコード (RFC 9114 §8.1)。
+const H3_REQUEST_REJECTED: u64 = 0x010b;
+
 /// 本クレートが名前を知らない静的テーブル索引。
 ///
 /// 表は全 99 件を持たない。知らない索引は誤りではなく、読み飛ばす対象。
@@ -467,6 +470,62 @@ async fn keeps_the_connection_when_a_request_is_not_web_transport() {
     assert_eq!(status, 400, "a request that is not WebTransport gets its own refusal");
     assert!(session.is_ready(), "the session already on this connection survives");
     assert_eq!(browser.connection.close_reason(), None, "the connection stays open");
+}
+
+#[tokio::test]
+async fn cancels_a_request_that_arrives_after_goaway() {
+    // RFC 9114 §5.2 は「通知した識別子以上の要求は明示的に取り消す」ことを求める。
+    // 応答を書いてしまうと「処理した」ことになる。`H3_REQUEST_REJECTED` で
+    // 流せば、クライアントは別の接続で試し直してよいと分かる。
+    let fixture = Fixture::start();
+    let authority = format!("localhost:{}", fixture.address.port());
+
+    let connecting = async {
+        let connection = fixture.connect_raw().await;
+        let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+        assert_eq!(browser.status, 200);
+        browser
+    };
+    let serving = async {
+        let connection = tokio::time::timeout(DEADLINE, fixture.server.accept())
+            .await
+            .expect("a connection arrives within the deadline")
+            .expect("the endpoint is still open")
+            .expect("http/3 setup succeeds");
+        let session = tokio::time::timeout(DEADLINE, async {
+            connection.accept_session().await.expect("valid request").accept().await
+        })
+        .await
+        .expect("a request arrives within the deadline")
+        .expect("can accept");
+        connection.send_goaway().await.expect("can send a goaway");
+        // 打ち切りは `accept_session` の中で起きる。呼んだまま待たせておく。
+        let listening = connection.clone();
+        drop(tokio::spawn(async move { listening.accept_session().await }));
+        (connection, session)
+    };
+    let (browser, (connection, session)) = tokio::join!(connecting, serving);
+
+    // GOAWAY の後で開いた要求。応答は来ず、ストリームが流される。
+    let (mut send, mut receive) = browser.connection.open_bi().await.expect("can open");
+    let block = build_browser_field_section(&authority, "/echo");
+    send.write_all(&build_frame(FRAME_HEADERS, &block)).await.expect("can write");
+
+    let mut scratch = [0u8; 64];
+    let outcome = tokio::time::timeout(DEADLINE, receive.read(&mut scratch))
+        .await
+        .expect("the server answers within the deadline");
+    assert!(
+        matches!(outcome, Err(quinn::ReadError::Reset(code)) if code.into_inner() == H3_REQUEST_REJECTED),
+        "expected a reset carrying H3_REQUEST_REJECTED, got {outcome:?}"
+    );
+
+    assert!(session.is_ready(), "the session opened before the goaway survives");
+    assert_eq!(
+        connection.peek_goaway_sent(),
+        Some(rustport::presentation::connections::SERVER_GOAWAY_IDENTIFIER),
+        "the wire identifier must not name a stream the peer still needs"
+    );
 }
 
 #[tokio::test]

@@ -17,8 +17,11 @@ use crate::domain::entities::sessions::{CloseInfo, Session as SessionEntity, Ses
 use crate::domain::errors::{Error, Result};
 use crate::domain::values::session_ids::SessionId;
 use crate::domain::values::stream_ids::StreamDirection;
-use crate::infrastructure::codecs::buffers::{Reader, Writer};
-use crate::infrastructure::codecs::capsules::{Capsule, CloseSession, encode_capsule};
+use crate::infrastructure::codecs::buffers::Writer;
+use crate::infrastructure::codecs::capsules::{
+    Capsule, CloseSession, capsule_types, decode_close_session, encode_capsule,
+};
+use crate::infrastructure::http3::readers::read_var_int;
 use crate::infrastructure::codecs::http3_frames::{
     encode_web_transport_stream_header, encode_web_transport_unidirectional_header,
 };
@@ -100,6 +103,8 @@ pub struct Session {
     unidirectional: AsyncMutex<UnidirectionalInbox>,
     /// 相手がセッションを閉じたら埋まる。
     closed: watch::Receiver<Option<CloseInfo>>,
+    /// 相手が終了を予告したら立つ。
+    draining: watch::Receiver<bool>,
     /// CONNECT ストリームの見張り。セッションを捨てるときに止める。
     watcher: JoinHandle<()>,
 }
@@ -125,12 +130,14 @@ impl Session {
         let id = entity.to_id();
         let state = Arc::new(Mutex::new(entity));
         let (sender, closed) = watch::channel(None);
+        let (drain_sender, draining) = watch::channel(false);
         let watcher = tokio::spawn(watch_connect_stream(
             connect_recv,
             connection.clone(),
             id,
             Arc::clone(&state),
             sender,
+            drain_sender,
         ));
         Self {
             connection,
@@ -141,6 +148,7 @@ impl Session {
             bidirectional: AsyncMutex::new(inbox.bidirectional),
             unidirectional: AsyncMutex::new(inbox.unidirectional),
             closed,
+            draining,
             watcher,
         }
     }
@@ -324,6 +332,45 @@ impl Session {
         Ok(())
     }
 
+    /// このセッションを畳む予告を送る (draft-ietf-webtrans-http3 §5)。
+    ///
+    /// 送っても受け取ってもセッションはそのまま使える。「そろそろ終わらせてくれ」と
+    /// 伝えるだけで、閉じるのは [`Session::close`]。
+    ///
+    /// **ブラウザ相手にはこちらを使う。** 接続全体を畳む
+    /// [`WebTransportConnection::send_goaway`] は仕様上「新しいセッションを開くな」
+    /// でしかないが、実測 (Chromium 141) では受け取った時点でクライアントが
+    /// 双方向ストリームを開けなくなり、既存のセッションごと落ちた。1 本だけ
+    /// 畳みたいなら予告のほうが安全で、draft も同じ使い分けを勧めている。
+    pub async fn send_drain(&self) -> Result<()> {
+        let mut buffer = [0u8; DRAIN_CAPSULE_LEN];
+        let mut writer = Writer::new(&mut buffer);
+        encode_capsule(&Capsule::DrainSession, &mut writer)?;
+        let written = writer.to_position();
+
+        let mut send = self.connect_send.lock().await;
+        send.write_all(&buffer[..written]).await?;
+        Ok(())
+    }
+
+    /// 相手が終了を予告しているかを返す。
+    ///
+    /// 立っていても通信はできる。新しいストリームを開くのをやめ、手持ちを
+    /// 片付けてから閉じるのが行儀のよい応じ方。
+    pub fn is_draining(&self) -> bool {
+        *self.draining.borrow()
+    }
+
+    /// 相手が終了を予告するまで待つ。
+    ///
+    /// 既に予告されていれば待たずに返る。予告のないまま閉じられた場合は
+    /// [`Error::Closed`]。
+    pub async fn wait_draining(&self) -> Result<()> {
+        let mut receiver = self.draining.clone();
+        receiver.wait_for(|drained| *drained).await.map_err(|_| Error::Closed)?;
+        Ok(())
+    }
+
     /// 相手がセッションを閉じるまで待ち、終了情報を返す。
     ///
     /// 既に閉じていれば待たずに返る。CONNECT ストリームを読むのは内部の見張り役で、
@@ -367,10 +414,12 @@ async fn watch_connect_stream(
     session_id: SessionId,
     state: Arc<Mutex<SessionEntity>>,
     closed: watch::Sender<Option<CloseInfo>>,
+    draining: watch::Sender<bool>,
 ) {
-    // 相手がリセットした場合も終わりに変わりはない。理由が読めないだけ。
-    let body = connect_recv.read_to_end(MAX_CLOSE_CAPSULE_LEN).await.unwrap_or_default();
-    let info = read_close_capsule(&body).unwrap_or_default();
+    // カプセルは 1 つずつ読む。読み切ってから解くと、終了予告が届いた時点では
+    // 分からず、セッションが終わるまで持ち越しになる。予告は「まだ使えるうちに
+    // 知らせる」ためのものなので、それでは意味がない。
+    let info = read_until_closed(&mut connect_recv, &draining).await;
     // 状態機械もここで進める。応用が `wait_closed` を呼ばなくても、
     // `is_ready` が終わったセッションを「まだ使える」と言わないようにする。
     if let Ok(mut state) = state.lock() {
@@ -380,28 +429,68 @@ async fn watch_connect_stream(
     crate::presentation::connections::unregister_session(&connection, session_id);
 }
 
+/// 終了カプセルかストリームの終わりまで、カプセルを 1 つずつ読む。
+///
+/// 相手がリセットした場合も終わりに変わりはない。理由が読めないだけ。
+async fn read_until_closed(
+    connect_recv: &mut quinn::RecvStream,
+    draining: &watch::Sender<bool>,
+) -> CloseInfo {
+    loop {
+        let Ok(capsule_type) = read_var_int(connect_recv).await else {
+            return CloseInfo::default();
+        };
+        let Ok(value) = read_capsule_value(connect_recv).await else {
+            return CloseInfo::default();
+        };
+        match capsule_type {
+            capsule_types::CLOSE_WEBTRANSPORT_SESSION => {
+                return read_close_value(&value).unwrap_or_default();
+            }
+            capsule_types::DRAIN_WEBTRANSPORT_SESSION => {
+                let _ = draining.send(true);
+            }
+            // 知らないカプセルは読み飛ばす (RFC 9297 §3.2)。
+            _ => {}
+        }
+    }
+}
+
+/// カプセルの値を長さぶん読む。
+///
+/// 上限は終了カプセルに合わせる。CONNECT ストリームに来るのは終了関係だけで、
+/// それ以上を申告する相手に付き合う理由がない。
+async fn read_capsule_value(connect_recv: &mut quinn::RecvStream) -> Result<Vec<u8>> {
+    let length = read_var_int(connect_recv).await?;
+    let length = usize::try_from(length).map_err(|_| Error::Closed)?;
+    if length > MAX_CLOSE_CAPSULE_LEN {
+        return Err(Error::Closed);
+    }
+    let mut value = vec![0u8; length];
+    connect_recv.read_exact(&mut value).await?;
+    Ok(value)
+}
+
 /// CONNECT ストリームから読み切る最大バイト数。
 ///
 /// 本来ここに来るのは終了カプセル 1 つだけ。上限を置くのは、相手が延々と
 /// 送り続けた場合にメモリを食い潰されないため。
 const MAX_CLOSE_CAPSULE_LEN: usize = 4096;
 
+/// 終了予告カプセルを組み立てる作業バッファの大きさ。
+///
+/// 型 (4 バイトの可変長整数) と長さ 0 で 5 バイト。
+const DRAIN_CAPSULE_LEN: usize = 16;
+
 // 仕様上許される最長の終了理由が入らないと、正当なカプセルを読み落とす。
 const _: () = assert!(
     MAX_CLOSE_CAPSULE_LEN >= 4 + crate::infrastructure::codecs::capsules::MAX_CLOSE_REASON_LEN
 );
 
-/// 終了カプセルを読む。カプセルがなければ [`None`]。
-fn read_close_capsule(body: &[u8]) -> Option<CloseInfo> {
-    let mut reader = Reader::new(body);
-    while !reader.is_empty() {
-        let capsule =
-            crate::infrastructure::codecs::capsules::decode_capsule(&mut reader).ok()?;
-        if let Capsule::CloseSession(close) = capsule {
-            return Some(CloseInfo::new(close.error_code, close.reason));
-        }
-    }
-    None
+/// 終了カプセルの値から終了情報を取り出す。
+fn read_close_value(value: &[u8]) -> Option<CloseInfo> {
+    let close = decode_close_session(value).ok()?;
+    Some(CloseInfo::new(close.error_code, close.reason))
 }
 
 #[cfg(test)]
@@ -428,47 +517,38 @@ mod tests {
         assert_eq!(config.with_max_sessions(4).max_sessions, 4);
     }
 
-    #[test]
-    fn reads_a_close_capsule_out_of_the_connect_stream() {
-        let mut buffer = [0u8; 64];
-        let mut writer = Writer::new(&mut buffer);
-        encode_capsule(
-            &Capsule::CloseSession(CloseSession { error_code: 7, reason: "done" }),
-            &mut writer,
-        )
-        .expect("room");
-        let written = writer.to_position();
+    use crate::infrastructure::codecs::capsules::MAX_CLOSE_REASON_LEN;
 
-        let info = read_close_capsule(&buffer[..written]).expect("has a capsule");
+    /// 終了カプセルの**値**だけを組み立てる。型と長さは見張り役が先に読む。
+    fn build_close_value(code: u32, reason: &str) -> Vec<u8> {
+        let mut value = code.to_be_bytes().to_vec();
+        value.extend_from_slice(reason.as_bytes());
+        value
+    }
+
+    #[test]
+    fn reads_the_code_and_reason_out_of_a_close_value() {
+        let info = read_close_value(&build_close_value(7, "done")).expect("valid value");
         assert_eq!(info.code, 7);
         assert_eq!(info.to_reason(), "done");
     }
 
     #[test]
-    fn treats_a_connect_stream_that_just_ends_as_a_plain_close() {
-        assert_eq!(read_close_capsule(&[]), None);
+    fn rejects_a_close_value_too_short_for_the_code() {
+        assert_eq!(read_close_value(&[0x00, 0x01]), None);
     }
 
     #[test]
-    fn ignores_capsules_that_are_not_the_close() {
-        let mut buffer = [0u8; 64];
-        let mut writer = Writer::new(&mut buffer);
-        encode_capsule(&Capsule::DrainSession, &mut writer).expect("room");
-        let written = writer.to_position();
-        assert_eq!(read_close_capsule(&buffer[..written]), None);
+    fn accepts_a_close_reason_at_the_maximum_length() {
+        let reason = "a".repeat(MAX_CLOSE_REASON_LEN);
+        assert!(read_close_value(&build_close_value(1, &reason)).is_some());
     }
 
     #[test]
-    fn round_trips_a_close_reason_at_the_maximum_length() {
-        let reason = "a".repeat(crate::infrastructure::codecs::capsules::MAX_CLOSE_REASON_LEN);
-        let mut buffer = vec![0u8; MAX_CLOSE_CAPSULE_LEN];
-        let mut writer = Writer::new(&mut buffer);
-        encode_capsule(
-            &Capsule::CloseSession(CloseSession { error_code: 1, reason: &reason }),
-            &mut writer,
-        )
-        .expect("fits within the read cap");
-        let written = writer.to_position();
-        assert!(read_close_capsule(&buffer[..written]).is_some());
+    fn rejects_a_close_reason_beyond_the_maximum() {
+        // 上限は相手が申告する長さ。超えたぶんを黙って切り詰めると、
+        // 理由の中身で判断する応用が別の値を見る。
+        let reason = "a".repeat(MAX_CLOSE_REASON_LEN + 1);
+        assert_eq!(read_close_value(&build_close_value(1, &reason)), None);
     }
 }

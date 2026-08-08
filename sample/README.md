@@ -129,4 +129,13 @@ CONNECT ストリームを見張る役を立て、終端で台帳から外すよ
 [tests/browser_shaped_requests.rs](../tests/browser_shaped_requests.rs) の
 手書きクライアントが上限超えに 429 が返ることを確かめている。
 
-**GOAWAY の送信。** 受信は実装してあるが、送る API はまだ無い。
+**GOAWAY を送った後も動くこと。** これは確かめられないのではなく、**確かめた結果
+動かなかった**。仕様上 GOAWAY は「新しいセッションを開くな」でしかなく既存の
+セッションは続くはずだが、Chromium 141 は受け取った直後に双方向ストリームを
+開けなくなり、セッションごと落ちる。1 本だけ畳みたいときは
+`Session::send_drain` (WT_DRAIN_SESSION) を使う。こちらはサンプルサーバが
+毎回送っていて、7 経路すべてが通ることを確認している。
+
+GOAWAY 自体の送受信は
+[tests/client_server_sessions.rs](../tests/client_server_sessions.rs) と
+[tests/browser_shaped_requests.rs](../tests/browser_shaped_requests.rs) で確認している。

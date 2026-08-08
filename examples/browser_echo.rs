@@ -221,6 +221,9 @@ async fn serve_session(session: Arc<Session>) {
 /// ブラウザの `incomingBidirectionalStreams` に流れる。折り返すだけでは
 /// この向きが動かないので、挨拶を 1 本送って確かめられるようにする。
 async fn greet_over_a_new_stream(session: Arc<Session>) {
+    // 終了予告も 1 度出しておく。相手はそのまま使い続けてよい。接続全体を畳む
+    // GOAWAY と違い、ブラウザのセッションを壊さないことを確かめる口。
+    let _ = session.send_drain().await;
     let Ok((mut send, mut receive)) = session.open_bi().await else {
         return;
     };

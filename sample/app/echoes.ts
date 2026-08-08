@@ -24,8 +24,14 @@ export async function readManifest(): Promise<Manifest> {
   return (await response.json()) as Manifest;
 }
 
-/** 16 進の文字列をバイト列にする。 */
-export function decodeHex(hex: string): Uint8Array {
+/**
+ * 16 進の文字列をバイト列にする。
+ *
+ * 戻り値を `Uint8Array<ArrayBuffer>` と明示する。裸の `Uint8Array` は
+ * `SharedArrayBuffer` 由来かもしれない型になり、`BufferSource` として
+ * 受け取ってもらえない。
+ */
+export function decodeHex(hex: string): Uint8Array<ArrayBuffer> {
   if (hex.length % 2 !== 0) {
     throw new Error(`指紋の長さが奇数: ${hex.length}`);
   }
@@ -116,6 +122,91 @@ export async function exchangeOnUnidirectionalStream(
     return readToEnd(value as ReadableStream);
   } finally {
     incoming.releaseLock();
+  }
+}
+
+/**
+ * サーバが開いた双方向ストリームを 1 本受け取って読む。
+ *
+ * こちらから開く経路とは別の道。エコーでは動かないので、サーバは
+ * セッションが立った直後に挨拶を 1 本送ってくる。
+ */
+export async function readServerStream(transport: WebTransport): Promise<string> {
+  const incoming = transport.incomingBidirectionalStreams.getReader();
+  try {
+    const { value, done } = await incoming.read();
+    if (done || value === undefined) {
+      throw new Error("サーバがストリームを開かなかった");
+    }
+    return readToEnd((value as WebTransportBidirectionalStream).readable);
+  } finally {
+    incoming.releaseLock();
+  }
+}
+
+/**
+ * 大きなペイロードを双方向ストリームで往復させ、戻ったバイト数を返す。
+ *
+ * 1 通に収まらない量を流して、フロー制御と再組み立てを通す。短い文字列の
+ * 往復では、この経路は 1 度も試されない。
+ */
+export async function exchangeLargePayload(
+  transport: WebTransport,
+  size: number,
+): Promise<number> {
+  const stream = await transport.createBidirectionalStream();
+  const writer = stream.writable.getWriter();
+  const chunk = new Uint8Array(64 * 1024).fill(0x61);
+  let sent = 0;
+  while (sent < size) {
+    await writer.write(chunk.subarray(0, Math.min(chunk.length, size - sent)));
+    sent += Math.min(chunk.length, size - sent);
+  }
+  await writer.close();
+  return countToEnd(stream.readable);
+}
+
+/**
+ * 受け付けていない経路へ繋ぎ、断られたかどうかを返す。
+ *
+ * サーバは拡張 CONNECT に 404 を返す。断ったあとも QUIC 接続は残るはずだが、
+ * ブラウザ側からはセッションが開かなかったことしか見えない。
+ */
+export async function probeRejectedPath(
+  manifest: Manifest,
+  path: string,
+): Promise<boolean> {
+  const url = new URL(manifest.url);
+  url.pathname = path;
+  const transport = new WebTransport(url.toString(), {
+    serverCertificateHashes: [
+      { algorithm: "sha-256", value: decodeHex(manifest.fingerprint) },
+    ],
+  });
+  try {
+    await transport.ready;
+  } catch {
+    return true;
+  }
+  // 開いてしまったら後始末をしてから失敗を伝える。
+  transport.close();
+  return false;
+}
+
+/** ストリームを終わりまで読み、バイト数だけ数える。 */
+async function countToEnd(stream: ReadableStream): Promise<number> {
+  const reader = stream.getReader();
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        return total;
+      }
+      total += (value as Uint8Array).byteLength;
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 

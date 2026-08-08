@@ -202,6 +202,11 @@ struct Fixture {
 impl Fixture {
     /// `localhost` 向けの自己署名証明書でサーバを立てる。
     fn start() -> Self {
+        Self::start_with_limit(4)
+    }
+
+    /// セッション数の上限を指定してサーバを立てる。
+    fn start_with_limit(max_sessions: u64) -> Self {
         let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec!["localhost".to_string()]).expect("can generate");
         let certificate = cert.der().clone();
@@ -211,7 +216,9 @@ impl Fixture {
         let tls = build_server_tls_config(vec![certificate.clone()], private_key)
             .expect("certificate matches the key");
         let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid literal");
-        let server = WebTransportServer::bind_with_tls(bind, tls).expect("can bind");
+        let server = WebTransportServer::bind_with_tls(bind, tls)
+            .expect("can bind")
+            .with_max_sessions(max_sessions);
         let address = server.read_local_address().expect("bound");
         Self { server, certificate, address }
     }
@@ -293,16 +300,77 @@ async fn perform_browser_handshake(
     }
 }
 
-/// 応答の `:status` を読む。200 は静的テーブル索引 25 で来る。
-fn read_status(block: &[u8]) -> u16 {
-    // 前置部 2 バイトの後、`1` + T=1 + 6 ビット索引。
-    assert_eq!(&block[..2], &[0x00, 0x00], "no dynamic table use");
-    let indexed = block[2];
-    assert_eq!(indexed & 0b1100_0000, 0b1100_0000, "static table reference");
-    match indexed & 0b0011_1111 {
-        25 => 200,
-        other => panic!("unexpected static index {other}"),
+/// 同じ接続の上に、もう 1 本セッションを開こうとする。
+///
+/// 相手が通知した上限は見ない。上限を守るのが**受け手の責務**であることを
+/// 確かめる試験なので、送り手は遠慮しない。
+async fn request_another_session(
+    connection: &quinn::Connection,
+    authority: &str,
+    path: &str,
+) -> (u16, quinn::SendStream, quinn::RecvStream) {
+    let (mut send, mut receive) = connection.open_bi().await.expect("can open");
+    let block = build_browser_field_section(authority, path);
+    send.write_all(&build_frame(FRAME_HEADERS, &block)).await.expect("can write");
+
+    let (frame_type, payload) = read_frame(&mut receive).await.expect("a response arrives");
+    assert_eq!(frame_type, FRAME_HEADERS);
+    (read_status(&payload), send, receive)
+}
+
+/// N ビット前置整数を読む。値と、読んだバイト数を返す。
+///
+/// [`write_prefixed_integer`] と対。本クレートの復号器を通すと、応答側の
+/// 取り違えが両側で相殺されて見えなくなる。
+fn read_prefixed_integer(bytes: &[u8], prefix_bits: u32) -> (u64, usize) {
+    let ceiling = (1u64 << prefix_bits) - 1;
+    let prefix = u64::from(bytes[0]) & ceiling;
+    if prefix < ceiling {
+        return (prefix, 1);
     }
+    let mut value = ceiling;
+    let mut shift = 0u32;
+    let mut position = 1;
+    loop {
+        let byte = bytes[position];
+        value += u64::from(byte & 0x7f) << shift;
+        position += 1;
+        if byte & 0x80 == 0 {
+            return (value, position);
+        }
+        shift += 7;
+    }
+}
+
+/// 応答の `:status` を読む。
+///
+/// 200 は静的テーブルの索引そのもので来る。それ以外は `:status` の名前参照に
+/// 値リテラルが続く。索引 24〜28 は 4 ビット前置に収まらないので継続バイトを伴う。
+fn read_status(block: &[u8]) -> u16 {
+    assert_eq!(&block[..2], &[0x00, 0x00], "no dynamic table use");
+    let body = &block[2..];
+    if body[0] & 0b1100_0000 == 0b1100_0000 {
+        let (index, _) = read_prefixed_integer(body, 6);
+        assert_eq!(index, 25, "the only indexed status we expect is 200");
+        return 200;
+    }
+    assert_eq!(body[0] & 0b1111_0000, 0b0101_0000, "a static name reference");
+    let (_, consumed) = read_prefixed_integer(body, 4);
+    read_status_literal(&body[consumed..])
+}
+
+/// `:status` の値リテラルを読む。
+fn read_status_literal(value: &[u8]) -> u16 {
+    let (len, header) = read_prefixed_integer(value, 7);
+    let raw = &value[header..header + len as usize];
+    let text = if value[0] & 0x80 == 0 {
+        String::from_utf8(raw.to_vec()).expect("utf8")
+    } else {
+        let mut decoded = Vec::new();
+        huffman_codes::decode(raw, &mut decoded).expect("valid huffman");
+        String::from_utf8(decoded).expect("utf8")
+    };
+    text.parse().expect("a numeric status")
 }
 
 /// サーバ側で次の接続を受け、最初のセッションを受け入れる。
@@ -318,6 +386,48 @@ async fn accept_session(server: &WebTransportServer) -> Session {
     .await
     .expect("a request arrives within the deadline")
     .expect("can accept")
+}
+
+#[tokio::test]
+async fn refuses_a_session_beyond_the_limit_it_advertised() {
+    // 上限を通知しておきながら守らないと、相手がこちらの確保量を決められる。
+    // セッション 1 本ごとに受信キューを 3 本抱えるので、放っておくと際限がない。
+    let fixture = Fixture::start_with_limit(1);
+    let authority = format!("localhost:{}", fixture.address.port());
+
+    let connecting = async {
+        let connection = fixture.connect_raw().await;
+        let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+        assert_eq!(browser.status, 200, "the first session fits the limit");
+        let (status, _send, _receive) =
+            request_another_session(&browser.connection, &authority, "/echo").await;
+        (browser, status)
+    };
+    let serving = async {
+        let connection = tokio::time::timeout(DEADLINE, fixture.server.accept())
+            .await
+            .expect("a connection arrives within the deadline")
+            .expect("the endpoint is still open")
+            .expect("http/3 setup succeeds");
+        let session = tokio::time::timeout(DEADLINE, async {
+            connection.accept_session().await.expect("valid request").accept().await
+        })
+        .await
+        .expect("a request arrives within the deadline")
+        .expect("can accept");
+
+        // 2 本目を断つのは `accept_session` の中。応用側には渡らないので、
+        // 呼んだまま待たせておく。
+        let listening = connection.clone();
+        drop(tokio::spawn(async move { listening.accept_session().await }));
+        session
+    };
+    let ((browser, second_status), session) = tokio::join!(connecting, serving);
+
+    assert_eq!(second_status, 429, "the second session must be refused, not accepted");
+    assert!(session.is_ready(), "refusing the second must not disturb the first");
+    assert_eq!(browser.connection.close_reason(), None, "the connection stays open");
+    assert_eq!(session.peek_connection().count_sessions(), 1);
 }
 
 #[tokio::test]

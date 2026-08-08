@@ -4,10 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import styles from "./page.module.css";
 import {
   exchangeDatagram,
+  exchangeLargePayload,
   exchangeOnBidirectionalStream,
   exchangeOnUnidirectionalStream,
   openSession,
+  probeRejectedPath,
   readManifest,
+  readServerStream,
 } from "./echoes";
 
 /** 画面に出す 1 行。 */
@@ -26,6 +29,12 @@ const ROUTES = [
   { label: "双方向ストリーム", exchange: exchangeOnBidirectionalStream },
   { label: "単方向ストリーム", exchange: exchangeOnUnidirectionalStream },
 ] as const;
+
+/** 大きなペイロードの試験に使う量。1 通にも 1 フレームにも収まらない。 */
+const LARGE_PAYLOAD_BYTES = 1024 * 1024;
+
+/** サーバが受け付けない経路。404 で断られること。 */
+const REJECTED_PATH = "/nope";
 
 /** 状態の表示名。 */
 const STATUS_LABELS: Record<Status, string> = {
@@ -128,6 +137,53 @@ export default function EchoConsole() {
     [append, message],
   );
 
+  const readGreeting = useCallback(async () => {
+    const session = transport.current;
+    if (session === null) {
+      append("error", "先に接続すること");
+      return;
+    }
+    try {
+      append("received", `サーバ発ストリーム ← ${await readServerStream(session)}`);
+    } catch (error) {
+      append("error", describeError(error));
+    }
+  }, [append]);
+
+  const sendLargePayload = useCallback(async () => {
+    const session = transport.current;
+    if (session === null) {
+      append("error", "先に接続すること");
+      return;
+    }
+    append("sent", `大きなデータ → ${LARGE_PAYLOAD_BYTES} バイト`);
+    try {
+      const echoed = await exchangeLargePayload(session, LARGE_PAYLOAD_BYTES);
+      const verdict = echoed === LARGE_PAYLOAD_BYTES ? "一致" : "不一致";
+      append(
+        echoed === LARGE_PAYLOAD_BYTES ? "received" : "error",
+        `大きなデータ ← ${echoed} バイト (${verdict})`,
+      );
+    } catch (error) {
+      append("error", describeError(error));
+    }
+  }, [append]);
+
+  const probeRejection = useCallback(async () => {
+    append("sent", `拒否される経路 → ${REJECTED_PATH}`);
+    try {
+      const refused = await probeRejectedPath(await readManifest(), REJECTED_PATH);
+      append(
+        refused ? "received" : "error",
+        refused
+          ? `拒否される経路 ← 断られた (期待どおり)`
+          : `拒否される経路 ← 受け入れられてしまった`,
+      );
+    } catch (error) {
+      append("error", describeError(error));
+    }
+  }, [append]);
+
   const connected = status === "ready";
 
   return (
@@ -167,6 +223,18 @@ export default function EchoConsole() {
             {route.label}
           </button>
         ))}
+      </div>
+
+      <div className={styles.routes}>
+        <button type="button" onClick={() => void readGreeting()} disabled={!connected}>
+          サーバ発ストリーム
+        </button>
+        <button type="button" onClick={() => void sendLargePayload()} disabled={!connected}>
+          1 MiB 往復
+        </button>
+        <button type="button" onClick={() => void probeRejection()}>
+          拒否される経路
+        </button>
       </div>
 
       <ol className={styles.log}>

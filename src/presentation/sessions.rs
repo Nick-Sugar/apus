@@ -25,7 +25,8 @@ use crate::infrastructure::codecs::http3_frames::{
 use crate::infrastructure::http3::dispatchers::{BidirectionalStream, SessionInboxReader};
 use crate::presentation::connections::WebTransportConnection;
 use crate::presentation::streams::{RecvStream, SendStream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::task::JoinHandle;
 
 /// セッションを開くときの設定。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,10 +82,13 @@ pub struct Session {
     connection: WebTransportConnection,
     entity: SessionEntity,
     connect_send: quinn::SendStream,
-    connect_recv: quinn::RecvStream,
     datagrams: AsyncMutex<DatagramInbox>,
     bidirectional: AsyncMutex<BidirectionalInbox>,
     unidirectional: AsyncMutex<UnidirectionalInbox>,
+    /// 相手がセッションを閉じたら埋まる。
+    closed: watch::Receiver<Option<CloseInfo>>,
+    /// CONNECT ストリームの見張り。セッションを捨てるときに止める。
+    watcher: JoinHandle<()>,
 }
 
 /// このセッション宛のデータグラムを待つ受け口。
@@ -105,14 +109,22 @@ impl Session {
         connect_recv: quinn::RecvStream,
         inbox: SessionInboxReader,
     ) -> Self {
+        let (sender, closed) = watch::channel(None);
+        let watcher = tokio::spawn(watch_connect_stream(
+            connect_recv,
+            connection.clone(),
+            entity.to_id(),
+            sender,
+        ));
         Self {
             connection,
             entity,
             connect_send,
-            connect_recv,
             datagrams: AsyncMutex::new(inbox.datagrams),
             bidirectional: AsyncMutex::new(inbox.bidirectional),
             unidirectional: AsyncMutex::new(inbox.unidirectional),
+            closed,
+            watcher,
         }
     }
 
@@ -265,9 +277,18 @@ impl Session {
     }
 
     /// 相手がセッションを閉じるまで待ち、終了情報を返す。
+    ///
+    /// 既に閉じていれば待たずに返る。CONNECT ストリームを読むのは内部の見張り役で、
+    /// ここはその結果を受け取るだけ。読み手が 2 つあると取り合いになる。
     pub async fn wait_closed(&mut self) -> Result<CloseInfo> {
-        let body = self.connect_recv.read_to_end(MAX_CLOSE_CAPSULE_LEN).await?;
-        let info = read_close_capsule(&body).unwrap_or_default();
+        let info = {
+            let mut receiver = self.closed.clone();
+            let slot = receiver
+                .wait_for(|slot| slot.is_some())
+                .await
+                .map_err(|_| Error::Closed)?;
+            slot.ok_or(Error::Closed)?
+        };
         self.entity.record_close_received(info);
         Ok(info)
     }
@@ -280,9 +301,33 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // 見張りは CONNECT ストリームが終わるまで動く。捨てるほうが先なら止める。
+        self.watcher.abort();
         // 振り分け表から外さないと、以後このセッション宛が溜まり続ける。
         crate::presentation::connections::unregister_session(&self.connection, self.entity.to_id());
     }
+}
+
+/// CONNECT ストリームを見張り、終わったらセッションを畳む。
+///
+/// このストリームが閉じることがセッションの終わり
+/// (draft-ietf-webtrans-http3 §5)。誰も読んでいないと、相手が閉じても受信側は
+/// 待ち続ける。応用が [`Session::wait_closed`] を呼ぶかどうかに関わらず畳めるよう、
+/// ここで見張る。呼ばないほうが普通で、`Arc<Session>` を並行に使う書き方では
+/// そもそも呼べない。
+///
+/// 振り分け表から外すと受信キューの送り口が落ち、待っている読み手がすべて
+/// [`Error::Closed`] で起きる。これが無いと、セッションごとにタスクが残り続ける。
+async fn watch_connect_stream(
+    mut connect_recv: quinn::RecvStream,
+    connection: WebTransportConnection,
+    session_id: SessionId,
+    closed: watch::Sender<Option<CloseInfo>>,
+) {
+    // 相手がリセットした場合も終わりに変わりはない。理由が読めないだけ。
+    let body = connect_recv.read_to_end(MAX_CLOSE_CAPSULE_LEN).await.unwrap_or_default();
+    let _ = closed.send(Some(read_close_capsule(&body).unwrap_or_default()));
+    crate::presentation::connections::unregister_session(&connection, session_id);
 }
 
 /// CONNECT ストリームから読み切る最大バイト数。

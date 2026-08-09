@@ -113,6 +113,10 @@ pub struct Dispatcher {
     goaway: Arc<Mutex<Option<u64>>>,
     /// 制御ストリームの席が埋まっているか。接続に 1 本だけ。
     control_taken: Arc<AtomicBool>,
+    /// QPACK エンコーダストリームの席。接続に 1 本だけ (RFC 9204 §4.2)。
+    qpack_encoder_taken: Arc<AtomicBool>,
+    /// QPACK デコーダストリームの席。接続に 1 本だけ。
+    qpack_decoder_taken: Arc<AtomicBool>,
 }
 
 impl core::fmt::Debug for Dispatcher {
@@ -131,6 +135,8 @@ impl Dispatcher {
             routes: Arc::new(Mutex::new(Routes::default())),
             goaway: Arc::new(Mutex::new(None)),
             control_taken: Arc::new(AtomicBool::new(false)),
+            qpack_encoder_taken: Arc::new(AtomicBool::new(false)),
+            qpack_decoder_taken: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -217,6 +223,19 @@ impl Dispatcher {
     /// [`Dispatcher::adopt`] が席を埋めるので、ここへ来るのは 2 本目以降。
     fn claim_control_stream(&self) -> bool {
         !self.control_taken.swap(true, Ordering::Relaxed)
+    }
+
+    /// QPACK ストリームの席を取る。既に埋まっていれば [`false`]。
+    ///
+    /// エンコーダとデコーダで別々に数える。RFC 9204 §4.2 はどちらも接続に
+    /// 1 本と定める。
+    fn claim_qpack_stream(&self, stream_type: u64) -> bool {
+        let taken = if stream_type == stream_types::QPACK_ENCODER {
+            &self.qpack_encoder_taken
+        } else {
+            &self.qpack_decoder_taken
+        };
+        !taken.swap(true, Ordering::Relaxed)
     }
 
     /// GOAWAY を記録する。
@@ -411,6 +430,13 @@ async fn route_unidirectional(
             abort_reading(receiver);
         }
         stream_types::QPACK_ENCODER | stream_types::QPACK_DECODER => {
+            // 各 1 本だけ。2 本目は `H3_STREAM_CREATION_ERROR`
+            // (RFC 9204 §4.2)。資源としては単方向ストリームの上限で頭打ちだが、
+            // 数えていないと相手の構成の誤りを黙って受け入れることになる。
+            if !dispatcher.claim_qpack_stream(stream_type) {
+                abort_reading(receiver);
+                return;
+            }
             // 動的テーブルの容量を 0 で通知しているので、相手はここへ表の更新を
             // 送れない。閉じてはならないので読み捨て続ける。
             drain_quietly(receiver).await;

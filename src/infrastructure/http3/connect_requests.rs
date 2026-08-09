@@ -10,10 +10,10 @@ use crate::domain::errors::{Error, Http3ErrorCode, Result};
 use crate::infrastructure::codecs::buffers::Writer;
 use crate::infrastructure::codecs::http3_frames::{Http3Frame, encode_http3_frame, frame_types};
 use crate::infrastructure::codecs::qpack::{
-    FieldIterator, FieldLine, encode_indexed_field, encode_named_field, encode_section_prefix,
-    find_status, static_indexes,
+    FieldIterator, FieldLine, accepts_field_name, encode_indexed_field, encode_named_field,
+    encode_section_prefix, find_status, static_indexes,
 };
-use crate::infrastructure::http3::readers::{read_frame, read_frame_body};
+use crate::infrastructure::http3::readers::{read_frame, read_frame_body_within};
 
 /// 拡張 CONNECT リクエストを組み立てる作業バッファの大きさ。
 const REQUEST_BUFFER_LEN: usize = 1024;
@@ -23,6 +23,13 @@ const RESPONSE_BUFFER_LEN: usize = 128;
 
 /// 拡張 CONNECT の応答を待つ上限。
 const RESPONSE_DEADLINE: core::time::Duration = core::time::Duration::from_secs(10);
+
+/// 拡張 CONNECT のヘッダブロックとして受け入れる最大長。
+///
+/// 実際に来るのは数百バイト。フレーム共通の上限 (1 MiB) を許す理由がない。
+/// この値は `MAX_FIELD_SECTION_SIZE` として SETTINGS でも通知するので、
+/// 行儀のよい相手には送る前に伝わる。
+pub const MAX_CONNECT_BLOCK_LEN: usize = 16 * 1024;
 
 /// 拡張 CONNECT を送り、応答の `:status` を返す。
 ///
@@ -97,7 +104,7 @@ pub struct ConnectRequest {
 /// HEADERS のフレーム型は、ストリームを振り分けた時点で読み終えている
 /// ([`crate::infrastructure::http3::dispatchers`])。ここは長さとペイロードから始める。
 pub async fn read_connect_request(receive: &mut quinn::RecvStream) -> Result<ConnectRequest> {
-    let payload = read_frame_body(receive).await?;
+    let payload = read_frame_body_within(receive, MAX_CONNECT_BLOCK_LEN).await?;
     parse_connect_request(&payload)
 }
 
@@ -119,6 +126,13 @@ fn parse_connect_request(block: &[u8]) -> Result<ConnectRequest> {
         let line = line?;
         let name = line.name.as_ref();
         let value = read_field_value(&line)?;
+        if name.is_empty() {
+            // 名前を知らない静的索引。復号器が空の名前で返す印で、ワイヤに空の
+            // 名前が載っていたわけではない (リテラルの空名は復号器が弾く)。
+            // 通常フィールドとして数え、中身は見ない。
+            seen.regular = true;
+            continue;
+        }
         verify_field_name(name)?;
         if !name.starts_with(b":") {
             seen.regular = true;
@@ -159,14 +173,10 @@ fn read_field_value<'a>(line: &'a FieldLine<'a>) -> Result<&'a str> {
 
 /// フィールド名を確かめる。
 ///
-/// RFC 9114 §4.2.2 は「フィールド名は符号化の前に小文字へ変換しなければならない。
-/// 大文字を含む要求や応答は不正なメッセージとして扱わなければならない」と述べる。
-/// 制御文字も同じ理由で通さない (値と同様、記録層への注入経路になる)。
+/// 判定は QPACK 側と同じ `tchar` (RFC 9110 §5.6.2、大文字は RFC 9114 §4.2.2 で
+/// 除く)。静的テーブル由来の名前もここを通るので、両方で同じ規則になる。
 fn verify_field_name(name: &[u8]) -> Result<()> {
-    let clean = name
-        .iter()
-        .all(|byte| !byte.is_ascii_uppercase() && *byte >= 0x20 && *byte != 0x7f);
-    if clean {
+    if accepts_field_name(name) {
         return Ok(());
     }
     Err(Error::Http3(Http3ErrorCode::MessageError))

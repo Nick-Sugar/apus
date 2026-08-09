@@ -19,6 +19,7 @@ use crate::domain::errors::{Error, Http3ErrorCode, Result};
 use crate::infrastructure::codecs::buffers::Writer;
 use crate::infrastructure::codecs::http3_frames::{frame_types, stream_types};
 use crate::infrastructure::http3::readers::{read_frame, read_var_int};
+use tokio::sync::mpsc;
 
 /// SETTINGS フレームを組み立てる作業バッファの大きさ。
 const SETTINGS_BUFFER_LEN: usize = 128;
@@ -35,6 +36,9 @@ const _: () = assert!(MAX_EARLY_STREAMS > 3);
 // かといって無制限に付き合う理由もない。
 const _: () = assert!(MAX_EARLY_STREAMS <= 16);
 
+/// 型を読み終えた単方向ストリーム。
+pub type TypedStream = (u64, quinn::RecvStream);
+
 /// SETTINGS を読み終えた時点の結果。
 #[derive(Debug)]
 pub struct SettingsExchange {
@@ -42,8 +46,12 @@ pub struct SettingsExchange {
     pub capabilities: PeerCapabilities,
     /// 相手の制御ストリーム。以後 GOAWAY を読むために保持する。
     pub control: quinn::RecvStream,
-    /// 制御ストリームより先に届いた単方向ストリーム。型は読み終えている。
-    pub early: Vec<(u64, quinn::RecvStream)>,
+    /// 制御ストリームより先に届いた単方向ストリーム。型が読めた順に流れる。
+    ///
+    /// **確立を抜けた時点でまだ型を書いていないものも、後からここへ来る。**
+    /// 待っている読み取りを打ち切って捨てると、黙っているだけの正当な
+    /// ストリームを潰す。引き取り手 (`Dispatcher::adopt`) が受け口を持ち続けること。
+    pub early: mpsc::UnboundedReceiver<TypedStream>,
 }
 
 /// 制御ストリームを開き、SETTINGS を送る。
@@ -69,19 +77,47 @@ pub async fn open_control_stream(
 /// 制御ストリームより先に他の単方向ストリーム (QPACK、GREASE) が来ることがある。
 /// それらは型だけ読んで持ち越し、確立後にディスパッチャへ引き渡す。
 pub async fn read_peer_settings(connection: &quinn::Connection) -> Result<SettingsExchange> {
+    let (sender, mut typed) = mpsc::unbounded_channel();
+    let mut opened = 0usize;
+    // 制御ストリームより先に型が読めたものを脇に置く。読んだチャネルへ戻すと、
+    // 自分で送って自分で受け取り続けることになる。
     let mut early = Vec::new();
     loop {
-        let mut stream = connection.accept_uni().await?;
-        let stream_type = read_var_int(&mut stream).await?;
-        if stream_type == stream_types::CONTROL {
-            let capabilities = read_settings_frame(&mut stream).await?;
-            return Ok(SettingsExchange { capabilities, control: stream, early });
+        tokio::select! {
+            stream = connection.accept_uni() => {
+                if opened >= MAX_EARLY_STREAMS {
+                    return Err(Error::Http3(Http3ErrorCode::MissingSettings));
+                }
+                opened += 1;
+                spawn_type_reader(stream?, sender.clone());
+            }
+            Some((stream_type, mut stream)) = typed.recv() => {
+                if stream_type != stream_types::CONTROL {
+                    early.push((stream_type, stream));
+                    continue;
+                }
+                let capabilities = read_settings_frame(&mut stream).await?;
+                // 脇に置いたぶんは、引き取り手が読む受け口へ流し込んでから渡す。
+                for pending in early {
+                    let _ = sender.send(pending);
+                }
+                return Ok(SettingsExchange { capabilities, control: stream, early: typed });
+            }
         }
-        if early.len() >= MAX_EARLY_STREAMS {
-            return Err(Error::Http3(Http3ErrorCode::MissingSettings));
-        }
-        early.push((stream_type, stream));
     }
+}
+
+/// ストリームの型を 1 つ読み、読めたら送る。
+///
+/// 1 本ずつ順番に読むと、先に開かれたストリームが型を書かずに黙っただけで、
+/// 後ろに並んだ制御ストリームへ辿り着けない。**本数の上限は直列待ちを防がない。**
+/// 期限は置かない。黙っているのは正当で、後から書いてよい。
+fn spawn_type_reader(mut stream: quinn::RecvStream, sender: mpsc::UnboundedSender<TypedStream>) {
+    drop(tokio::spawn(async move {
+        if let Ok(stream_type) = read_var_int(&mut stream).await {
+            let _ = sender.send((stream_type, stream));
+        }
+    }));
 }
 
 /// 制御ストリームの最初のフレームを SETTINGS として読む。

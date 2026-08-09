@@ -287,10 +287,18 @@ impl Session {
     ///
     /// 何度呼んでも、また同時に呼んでも、カプセルは 1 度しか出ない。
     pub async fn close(&self, code: u32, reason: &str) -> Result<()> {
+        // **状態を進める前に確かめる。** 後で符号化に失敗すると、状態だけ
+        // 「終了処理中」に進んでカプセルは出ない。2 度目の呼び出しは進んだ状態を
+        // 見て `Ok` を返すので、呼び出し側には成功に見えて相手には何も届かない。
+        verify_close_reason(reason)?;
         if !self.begin_closing(CloseInfo::new(code, reason))? {
             return Ok(());
         }
-        self.write_close_capsule(code, reason).await?;
+        if let Err(error) = self.write_close_capsule(code, reason).await {
+            // 書けなかった。半端な状態で黙るより、終端まで進めて畳む。
+            self.abandon();
+            return Err(error);
+        }
         if let Ok(mut state) = self.state.lock() {
             state.finish();
         }
@@ -299,6 +307,17 @@ impl Session {
         // 閉じた側にだけタスクが残る。
         crate::presentation::connections::unregister_session(&self.connection, self.id);
         Ok(())
+    }
+
+    /// 終了カプセルを書けなかったセッションを終端へ倒す。
+    ///
+    /// 状態だけ「終了処理中」で止めると、`is_ready` は偽なのに待っている読み手は
+    /// 起きないままになる。台帳からも外して畳み切る。
+    fn abandon(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.record_aborted();
+        }
+        crate::presentation::connections::unregister_session(&self.connection, self.id);
     }
 
     /// 状態を「終了処理中」へ進める。既に進んでいれば [`false`]。
@@ -523,6 +542,25 @@ const DRAIN_CAPSULE_LEN: usize = 16;
 
 /// 知らないカプセルを読み捨てるときの 1 回ぶん。
 const DISCARD_CHUNK_LEN: usize = 1024;
+
+// 応用が渡せる終了理由の上限は、ワイヤの上限と一致していなければならない。
+// ずれると、通した理由が符号化で弾かれる。
+const _: () = assert!(
+    crate::domain::entities::sessions::MAX_CLOSE_REASON_LEN
+        == crate::infrastructure::codecs::capsules::MAX_CLOSE_REASON_LEN
+);
+
+/// 終了理由が仕様の長さに収まっているかを確かめる。
+///
+/// draft-ietf-webtrans-http3-16 §6 は 1024 バイトを上限とする。切り詰めると
+/// 相手が読む理由が呼び出し側の意図と変わるので、弾いて呼び直させる。
+/// 弾いた時点では状態を進めていないので、短くすればそのまま閉じられる。
+fn verify_close_reason(reason: &str) -> Result<()> {
+    if reason.len() > crate::domain::entities::sessions::MAX_CLOSE_REASON_LEN {
+        return Err(Error::Codec(crate::domain::errors::CodecError::MalformedField));
+    }
+    Ok(())
+}
 
 // 仕様上許される最長の終了理由が入らないと、正当なカプセルを読み落とす。
 const _: () = assert!(

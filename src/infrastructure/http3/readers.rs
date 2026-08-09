@@ -38,18 +38,29 @@ pub async fn read_frame(stream: &mut quinn::RecvStream) -> Result<(u64, Vec<u8>)
     Ok((frame_type, read_frame_body(stream).await?))
 }
 
+/// 上限を指定してフレームのペイロードを読む。
+///
+/// 拡張 CONNECT のヘッダブロックは実際には数百バイトで、[`MAX_FRAME_LEN`] の
+/// 1 MiB を許す理由がない。用途ごとに絞れるようにしておく。
+pub async fn read_frame_body_within(
+    stream: &mut quinn::RecvStream,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let length = read_var_int(stream).await?;
+    let length = usize::try_from(length).map_err(|_| Error::Codec(CodecError::MalformedField))?;
+    if length > limit {
+        return Err(Error::Codec(CodecError::MalformedField));
+    }
+    read_exactly(stream, length).await
+}
+
 /// 型を読み終えたフレームの、長さとペイロードだけを読む。
 ///
 /// 双方向ストリームの振り分けでは、WebTransport の信号値かどうかを見るために
 /// 先頭の可変長整数を必ず 1 つ消費する。WebTransport でなければそれはフレーム型
 /// だったので、続きをここから読む。
 pub async fn read_frame_body(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
-    let length = read_var_int(stream).await?;
-    let length = usize::try_from(length).map_err(|_| Error::Codec(CodecError::MalformedField))?;
-    if length > MAX_FRAME_LEN {
-        return Err(Error::Codec(CodecError::MalformedField));
-    }
-    read_exactly(stream, length).await
+    read_frame_body_within(stream, MAX_FRAME_LEN).await
 }
 
 /// `length` バイトを、**実際に届いた量だけ**確保しながら読む。

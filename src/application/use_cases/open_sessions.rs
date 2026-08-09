@@ -76,6 +76,12 @@ pub fn write_client_settings(
     let entries = [
         (settings::ENABLE_CONNECT_PROTOCOL, 1),
         (settings::H3_DATAGRAM, 1),
+        // 受け入れるヘッダの大きさを先に伝える。行儀のよい相手はこれを超える
+        // 要求を組み立てない。読み取り側の上限と同じ値にすること。
+        (
+            settings::MAX_FIELD_SECTION_SIZE,
+            crate::infrastructure::http3::connect_requests::MAX_CONNECT_BLOCK_LEN as u64,
+        ),
         (settings::WEBTRANSPORT_MAX_SESSIONS, max_sessions),
         (settings::ENABLE_WEBTRANSPORT, u64::from(max_sessions > 0)),
         // 動的テーブルを使わせない。既定も 0 だが、明示しておくと相手の実装が

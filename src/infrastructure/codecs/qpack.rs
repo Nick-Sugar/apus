@@ -334,11 +334,41 @@ fn decode_literal_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, Co
 
 /// フィールド名として通してよいバイトだけかを確かめる。
 ///
-/// RFC 9114 §4.2.2 は大文字を含む名前を不正なメッセージとして扱うことを求める。
-/// 制御文字も通さない。ここで弾くのは、[`FieldLine`] を直接使う利用者にも
-/// 効かせるため。拡張 CONNECT の読み手はさらに上の層でも確かめている。
-fn accepts_field_name(name: &[u8]) -> bool {
-    name.iter().all(|byte| !byte.is_ascii_uppercase() && *byte >= 0x20 && *byte != 0x7f)
+/// RFC 9110 §5.6.2 の `tchar` に限る。大文字は RFC 9114 §4.2.2 が不正な
+/// メッセージとして扱うことを求めるので除く。空の名前も通さない。
+///
+/// 「制御文字でなければよい」では緩い。空白や `(),/;<=>?@[\]{}"`、非 ASCII が
+/// 通ってしまう。CR/LF が無いのでログ注入や応答分割にはならないが、
+/// [`FieldLine`] は公開 API なので、これで中継を書く利用者には smuggling の
+/// 余地が残る。ここで閉じておく。
+///
+/// 先頭の `:` だけは別扱い。疑似ヘッダの印で、`tchar` ではない。
+pub fn accepts_field_name(name: &[u8]) -> bool {
+    let body = name.strip_prefix(b":").unwrap_or(name);
+    !body.is_empty() && body.iter().all(|byte| is_tchar(*byte))
+}
+
+/// RFC 9110 §5.6.2 の `tchar` かを判定する。大文字は除く。
+const fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_lowercase()
+        || byte.is_ascii_digit()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// フィールドセクション全体を順に取り出す走査子。
@@ -623,6 +653,36 @@ mod tests {
         assert_eq!(find_static_index(":scheme", "https"), Some(23));
         assert_eq!(find_static_name_index(":authority"), Some(0));
         assert_eq!(find_static_index(":method", "TRACE"), None);
+    }
+
+    #[test]
+    fn limits_field_names_to_tchar() {
+        // RFC 9110 §5.6.2。「制御文字でなければよい」だと空白や区切り記号が通り、
+        // `FieldLine` で中継を書く利用者に smuggling の余地が残る。
+        assert!(accepts_field_name(b"content-length"));
+        assert!(accepts_field_name(b"x-custom.name_1"));
+        assert!(accepts_field_name(b":method"), "the pseudo-header colon is allowed");
+
+        assert!(!accepts_field_name(b""), "an empty name is not a name");
+        assert!(!accepts_field_name(b":"), "a bare colon has no name after it");
+        assert!(!accepts_field_name(b"has space"));
+        assert!(!accepts_field_name(b"has;semicolon"));
+        assert!(!accepts_field_name(b"has(paren)"));
+        assert!(!accepts_field_name(b"has/slash"));
+        assert!(!accepts_field_name(b"Uppercase"), "RFC 9114 4.2.2");
+        assert!(!accepts_field_name(&[0xc3, 0xa9]), "non-ascii");
+    }
+
+    #[test]
+    fn rejects_a_literal_field_whose_name_is_not_tchar() {
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        encode_literal_field("bad name", "value", &mut writer).expect("room");
+        let written = writer.to_position();
+
+        let mut lines = FieldIterator::new(&buffer[..written]).expect("valid prefix");
+        assert_eq!(lines.next(), Some(Err(CodecError::MalformedField)));
     }
 
     #[test]

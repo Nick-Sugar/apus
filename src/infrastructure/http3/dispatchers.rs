@@ -172,17 +172,25 @@ impl Dispatcher {
     ///
     /// SETTINGS を読む都合で、ディスパッチャが回り出す前に何本か受け取っている。
     /// それらをここで本来の扱いに戻す。
-    pub fn adopt(&self, control: quinn::RecvStream, early: Vec<(u64, quinn::RecvStream)>) {
+    pub fn adopt(
+        &self,
+        control: quinn::RecvStream,
+        mut early: mpsc::UnboundedReceiver<(u64, quinn::RecvStream)>,
+    ) {
         // 制御ストリームの席はここで埋まる。以後に来るものは 2 本目。
         let _ = self.claim_control_stream();
         let dispatcher = self.clone();
         tokio::spawn(async move {
             drain_control_stream(&dispatcher, control).await;
         });
-        for (stream_type, receiver) in early {
-            let dispatcher = self.clone();
-            tokio::spawn(route_unidirectional(dispatcher, stream_type, receiver));
-        }
+        // 受け口を持ち続ける。確立の時点でまだ型を書いていないストリームも、
+        // 後から型が読めた時点でここへ流れてくる。
+        let dispatcher = self.clone();
+        drop(tokio::spawn(async move {
+            while let Some((stream_type, receiver)) = early.recv().await {
+                tokio::spawn(route_unidirectional(dispatcher.clone(), stream_type, receiver));
+            }
+        }));
     }
 
     /// セッションの登録を解除する。以後そのセッション宛は捨てられる。

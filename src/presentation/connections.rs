@@ -73,6 +73,38 @@ struct ConnectionState {
 /// 識別子は 62 ビットに収まるので、この値と衝突しない。
 const NOT_SENT: u64 = u64::MAX;
 
+/// 台帳への登録。畳む前に手放すと登録が消える。
+///
+/// 失敗経路ごとに `unregister` を書くと、`?` を 1 つ足した時点で漏れる。実際に
+/// `send_connect_request` と `write_connect_response` の 2 箇所で漏れていて、
+/// セッション枠が恒久的に失われていた。所有物にして、成立したときだけ残す。
+#[derive(Debug)]
+struct SessionRegistration {
+    dispatcher: Dispatcher,
+    session_id: SessionId,
+    committed: bool,
+}
+
+impl SessionRegistration {
+    /// 登録した直後の状態を包む。
+    const fn hold(dispatcher: Dispatcher, session_id: SessionId) -> Self {
+        Self { dispatcher, session_id, committed: false }
+    }
+
+    /// セッションが立った。登録を残す。
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SessionRegistration {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.dispatcher.unregister(self.session_id);
+        }
+    }
+}
+
 /// 受け入れ待ちの 1 枠。落ちた時点で数が戻る。
 #[derive(Debug)]
 struct ReservedSlot(Arc<AtomicUsize>);
@@ -178,6 +210,7 @@ impl WebTransportConnection {
         let (dispatcher, control, capabilities) =
             initialise(&connection, max_sessions).await?;
         verify_client_side(&capabilities)?;
+        tokio::spawn(drive(connection.clone(), dispatcher.clone()));
         Ok(Self {
             inner: Arc::new(ConnectionState {
                 connection,
@@ -205,7 +238,9 @@ impl WebTransportConnection {
         crate::application::use_cases::accept_sessions::verify_client_capabilities(
             &capabilities,
         )?;
+        // 受け口を用意してから回す。順序を逆にすると最初の CONNECT を落とす。
         let requests = dispatcher.accept_requests();
+        tokio::spawn(drive(connection.clone(), dispatcher.clone()));
         Ok(Self {
             inner: Arc::new(ConnectionState {
                 connection,
@@ -262,18 +297,17 @@ impl WebTransportConnection {
         let mut entity = begin_session(stream_id, &self.inner.capabilities)?;
 
         // 応答より前に相手がストリームを開いてくることがあるので、先に登録する。
+        // 立たなかったときに登録を戻すのは `registration` の役目。
         let session_id = entity.to_id();
         let inbox = self.inner.dispatcher.register(session_id);
+        let registration =
+            SessionRegistration::hold(self.inner.dispatcher.clone(), session_id);
 
         let request = SessionRequest { authority, path, origin };
         let status = send_connect_request(&mut send, &mut receive, &request).await?;
-        if let Err(error) =
-            entity.record_connect_response(status, self.inner.capabilities.accepts_datagrams)
-        {
-            self.inner.dispatcher.unregister(session_id);
-            return Err(error);
-        }
+        entity.record_connect_response(status, self.inner.capabilities.accepts_datagrams)?;
 
+        registration.commit();
         Ok(Session::assemble(self.clone(), entity, send, receive, inbox))
     }
 
@@ -307,17 +341,17 @@ impl WebTransportConnection {
             else {
                 continue;
             };
-            if self.count_pending_sessions() >= self.to_session_limit() {
+            let Some(reserved) = self.try_reserve_session_slot() else {
                 // 断っても接続は残す。1 本閉じれば次は受けられる。
                 let _ = refuse_stream(&mut send, SESSION_LIMIT_STATUS).await;
                 continue;
-            }
+            };
             return Ok(IncomingSession {
                 connection: self.clone(),
                 request,
                 connect_send: send,
                 connect_recv: receive,
-                _reserved: self.reserve_session_slot(),
+                _reserved: reserved,
             });
         }
     }
@@ -445,18 +479,23 @@ impl WebTransportConnection {
         Some((request, send, receive))
     }
 
-    /// 受け入れ待ちを 1 つ数え上げる。落ちたら減る。
-    fn reserve_session_slot(&self) -> ReservedSlot {
-        self.inner.reserved.fetch_add(1, Ordering::Relaxed);
-        ReservedSlot(Arc::clone(&self.inner.reserved))
-    }
-
-    /// 台帳に載っているぶんと、受け入れ待ちのぶんを足して返す。
+    /// 空きがあれば受け入れ待ちを 1 つ確保する。無ければ [`None`]。
     ///
-    /// 登録は応用が [`IncomingSession::accept`] を呼ぶまで起きない。台帳だけを
-    /// 見ていると、受け入れる前に何本も取り出して上限を越えられる。
-    fn count_pending_sessions(&self) -> usize {
-        self.count_sessions() + self.inner.reserved.load(Ordering::Relaxed)
+    /// 判定と確保を `fetch_update` で 1 つにする。分けると、`accept_session` を
+    /// 複数のタスクから呼んだときに同時呼び出し数ぶん上限を越えられる。
+    ///
+    /// 登録は応用が [`IncomingSession::accept`] を呼ぶまで起きないので、台帳の数
+    /// だけでは足りない。受け入れ待ちのぶんも足して見る。
+    fn try_reserve_session_slot(&self) -> Option<ReservedSlot> {
+        let limit = self.to_session_limit();
+        let registered = self.count_sessions();
+        self.inner
+            .reserved
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                (registered.saturating_add(reserved) < limit).then_some(reserved + 1)
+            })
+            .ok()?;
+        Some(ReservedSlot(Arc::clone(&self.inner.reserved)))
     }
 
     /// 自分が相手に通知したセッション数の上限を返す。
@@ -496,7 +535,10 @@ async fn initialise(
 
     let dispatcher = Dispatcher::new();
     dispatcher.adopt(exchange.control, exchange.early);
-    tokio::spawn(drive(connection.clone(), dispatcher.clone()));
+    // **駆動役はここでは回さない。** 回すと、受け口を用意し終える前に相手の
+    // 拡張 CONNECT を受け取って捨てうる。クライアントは制御ストリームの直後に
+    // CONNECT を書いてよいので、この隙間は実際に踏まれる。回すのは呼び出し側が
+    // `accept_requests` を済ませてから。
     Ok((dispatcher, control, exchange.capabilities))
 }
 
@@ -547,14 +589,14 @@ impl IncomingSession {
         // 応答を書く前に登録する。クライアントは CONNECT を送った直後から
         // ストリームを開いてよい (draft-ietf-webtrans-http3 §4.2)。
         let inbox = self.connection.peek_dispatcher().register(session_id);
+        let registration =
+            SessionRegistration::hold(self.connection.peek_dispatcher().clone(), session_id);
 
         write_connect_response(&mut self.connect_send, 200).await?;
         let accepts_datagrams = self.connection.to_capabilities().accepts_datagrams;
-        if let Err(error) = entity.record_connect_accepted(accepts_datagrams) {
-            self.connection.peek_dispatcher().unregister(session_id);
-            return Err(error);
-        }
+        entity.record_connect_accepted(accepts_datagrams)?;
 
+        registration.commit();
         Ok(Session::assemble(
             self.connection,
             entity,

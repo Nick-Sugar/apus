@@ -801,6 +801,48 @@ async fn ends_the_session_only_on_the_close_capsule() {
 }
 
 #[tokio::test]
+async fn returns_the_session_slot_when_accepting_fails() {
+    // 登録してから応答を書くまでの間に失敗すると、以前は登録が残った。
+    // 枠は上限判定に使われるので、繰り返すとその接続は以後すべて 429 になる。
+    let pair = Pair::start();
+    let connecting = pair.open_session();
+    let accepting = async {
+        let incoming = pair.accept_request().await;
+        let connection = incoming.peek_connection().clone();
+        // 応答を書けない状態にしてから受け入れる。
+        incoming.peek_connection().peek_quinn().close(0u32.into(), b"gone");
+        let outcome = incoming.accept().await;
+        (connection, outcome)
+    };
+    let (_client, (connection, outcome)) = tokio::join!(connecting, accepting);
+
+    assert!(outcome.is_err(), "writing the response cannot succeed on a closed connection");
+    assert_eq!(connection.count_sessions(), 0, "a failed accept must not keep the slot");
+}
+
+#[tokio::test]
+async fn refuses_a_close_reason_longer_than_the_specification_allows() {
+    // 上限を超える理由は符号化できない。以前は状態だけ「終了処理中」に進み、
+    // カプセルは出ないまま 2 度目の `close` が成功を返していた。相手には
+    // 何も届かず、こちらは畳んだつもりになる。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    let too_long = "a".repeat(1025);
+    assert!(client_session.close(1, &too_long).await.is_err(), "the reason must be refused");
+
+    // 弾いた時点では状態を進めていないので、短くすればそのまま閉じられる。
+    assert!(client_session.is_ready(), "a refused close must leave the session usable");
+    client_session.close(2, "short enough").await.expect("can still close");
+
+    let info = tokio::time::timeout(DEADLINE, server_session.wait_closed())
+        .await
+        .expect("arrives within the deadline")
+        .expect("valid capsule");
+    assert_eq!(info.code, 2);
+}
+
+#[tokio::test]
 async fn reports_the_close_capsule_to_the_other_end() {
     let pair = Pair::start();
     let (client_session, server_session) = establish(&pair).await;

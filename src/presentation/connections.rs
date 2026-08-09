@@ -400,9 +400,14 @@ impl WebTransportConnection {
     ///
     /// [`Session::send_drain`]: crate::presentation::sessions::Session::send_drain
     pub async fn send_goaway(&self) -> Result<()> {
+        // **決定・記録・書き込みを 1 つの錠の中で行う。** 決定を外に出すと、
+        // 同時に呼ばれたときに「後から計算したほうが先に書く」順序が起きる。
+        // 間に新しい要求が届いていると、ワイヤ上で識別子が増える。増やすのは
+        // `H3_ID_ERROR` にあたる違反で、相手は接続ごと落としてよい。
+        let mut control = self.inner.control.lock().await;
         let identifier = self.to_next_goaway_identifier();
         self.draw_the_line();
-        // 先に記録する。書き込みが途中で失敗しても、以後の判定が揺れないように。
+        // 書き込みが途中で失敗しても、以後の判定が揺れないように先に記録する。
         self.inner.goaway_sent.store(identifier, Ordering::Relaxed);
 
         let mut buffer = [0u8; GOAWAY_BUFFER_LEN];
@@ -410,7 +415,6 @@ impl WebTransportConnection {
         encode_http3_frame(&Http3Frame::GoAway { identifier }, &mut writer)?;
         let written = writer.to_position();
 
-        let mut control = self.inner.control.lock().await;
         control.write_all(&buffer[..written]).await?;
         Ok(())
     }
@@ -440,10 +444,16 @@ impl WebTransportConnection {
     ///
     /// 線は一度引いたら動かさない。後から来た要求で緩めると、断ると言った相手を
     /// 受け入れてしまう。
+    /// 呼び出しは `send_goaway` が制御ストリームの錠で直列化しているが、読んで
+    /// 書くのを分けない。分けたままだと、順序を守っているのが錠であることが
+    /// 見えず、外へ出した瞬間に線が緩む。
     fn draw_the_line(&self) {
         let proposed = self.inner.next_rejected.load(Ordering::Relaxed);
-        let existing = self.inner.refuse_from.load(Ordering::Relaxed);
-        self.inner.refuse_from.store(proposed.min(existing), Ordering::Relaxed);
+        let _ = self.inner.refuse_from.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |existing| (proposed < existing).then_some(proposed),
+        );
     }
 
     /// 自分が通知した GOAWAY の識別子を返す。まだなら [`None`]。

@@ -27,7 +27,7 @@ use std::borrow::Cow;
 /// 知らなくても次の項目へ進める。ブラウザは `sec-fetch-*` のような項目を索引で
 /// 送ってくるので、知らない索引を弾くと本物のブラウザが 1 つも通らない。
 /// 索引 90 (`origin`) はブラウザが必ず送る。ここに無いと拡張 CONNECT が読めない。
-const STATIC_TABLE: [(u64, &str, &str); 32] = [
+const STATIC_TABLE: [(u64, &str, &str); 41] = [
     (0, ":authority", ""),
     (1, ":path", "/"),
     (2, "age", "0"),
@@ -59,8 +59,35 @@ const STATIC_TABLE: [(u64, &str, &str); 32] = [
     (28, ":status", "503"),
     (29, "accept", "*/*"),
     (30, "accept", "application/dns-message"),
+    // 疑似ヘッダの項目は残らず持つ。名前が引けないと通常フィールドとして
+    // 数えてしまい、要求に `:status` が載っていても RFC 9114 §4.3.3 の
+    // 「定義されていない疑似ヘッダを受け取らない」を通り抜ける。
+    // 表に載る疑似ヘッダは 0、1、15〜28、63〜71 で全部 (RFC 9204 Appendix A)。
+    (63, ":status", "100"),
+    (64, ":status", "204"),
+    (65, ":status", "206"),
+    (66, ":status", "302"),
+    (67, ":status", "400"),
+    (68, ":status", "403"),
+    (69, ":status", "421"),
+    (70, ":status", "425"),
+    (71, ":status", "500"),
     (90, "origin", ""),
 ];
+
+// 表に載せた疑似ヘッダの索引が、RFC 9204 Appendix A の集合と一致すること。
+// 1 つ落とすと、その索引で送られた疑似ヘッダが通常フィールドとして数えられる。
+const _: () = {
+    let mut index = 0;
+    let mut found = 0;
+    while index < STATIC_TABLE.len() {
+        if STATIC_TABLE[index].1.as_bytes()[0] == b':' {
+            found += 1;
+        }
+        index += 1;
+    }
+    assert!(found == 25, "0, 1, 15..=28, 63..=71 で 25 件");
+};
 
 /// 静的テーブルの索引。
 pub mod static_indexes {
@@ -404,11 +431,21 @@ pub fn find_status(block: &[u8]) -> Result<u16, CodecError> {
         if line.name.as_ref() != b":status" {
             continue;
         }
-        let text =
-            core::str::from_utf8(line.value.as_ref()).map_err(|_| CodecError::MalformedField)?;
-        return text.parse().map_err(|_| CodecError::MalformedField);
+        return read_status_value(line.value.as_ref());
     }
     Err(CodecError::MalformedField)
+}
+
+/// `:status` の値を読む。
+///
+/// RFC 9114 §4.1.2 は 3 桁の数字を要求する。`str::parse` に任せると符号や
+/// 空白の付いた値を通してしまい、厳密に解く中継と解釈が割れる。
+fn read_status_value(value: &[u8]) -> Result<u16, CodecError> {
+    let digits: [u8; 3] = value.try_into().map_err(|_| CodecError::MalformedField)?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return Err(CodecError::MalformedField);
+    }
+    Ok(digits.iter().fold(0u16, |status, digit| status * 10 + u16::from(digit - b'0')))
 }
 
 #[cfg(test)]
@@ -653,6 +690,33 @@ mod tests {
         assert_eq!(find_static_index(":scheme", "https"), Some(23));
         assert_eq!(find_static_name_index(":authority"), Some(0));
         assert_eq!(find_static_index(":method", "TRACE"), None);
+    }
+
+    #[test]
+    fn requires_three_digits_for_a_status() {
+        // RFC 9114 §4.1.2 は 3 桁の数字を要求する。`str::parse` に任せると
+        // 符号付きや空白入りが通り、厳密に解く中継と解釈が割れる。
+        assert_eq!(read_status_value(b"200"), Ok(200));
+        assert_eq!(read_status_value(b"503"), Ok(503));
+        assert_eq!(read_status_value(b"100"), Ok(100));
+
+        assert_eq!(read_status_value(b"+20"), Err(CodecError::MalformedField));
+        assert_eq!(read_status_value(b" 20"), Err(CodecError::MalformedField));
+        assert_eq!(read_status_value(b"20"), Err(CodecError::MalformedField));
+        assert_eq!(read_status_value(b"2000"), Err(CodecError::MalformedField));
+        assert_eq!(read_status_value(b""), Err(CodecError::MalformedField));
+    }
+
+    #[test]
+    fn names_every_pseudo_header_the_static_table_carries() {
+        // 名前が引けない疑似ヘッダは通常フィールドとして数えられ、要求に
+        // `:status` が載っていても定義済みかどうかの判定を素通りする。
+        for index in [0, 1, 15, 21, 22, 23, 24, 28, 63, 67, 71] {
+            let (name, _) = find_static_entry(index).expect("a pseudo-header entry");
+            assert!(name.starts_with(':'), "index {index} must resolve to a pseudo-header");
+        }
+        assert_eq!(find_static_entry(63), Some((":status", "100")));
+        assert_eq!(find_static_entry(71), Some((":status", "500")));
     }
 
     #[test]

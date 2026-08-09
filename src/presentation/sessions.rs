@@ -69,7 +69,13 @@ impl<'a> SessionConfig<'a> {
     pub fn to_server_name(&self) -> &'a str {
         match self.authority.rsplit_once(':') {
             // IPv6 リテラルのコロンと取り違えないよう、後ろが数字のときだけ落とす。
-            Some((host, port)) if port.chars().all(|digit| digit.is_ascii_digit()) => host,
+            // 空も弾く。`"example.com:"` は末尾のコロンごと落ちてしまい、
+            // `examples/browser_echo.rs` の `strip_port` と判定が食い違う。
+            Some((host, port))
+                if !port.is_empty() && port.chars().all(|digit| digit.is_ascii_digit()) =>
+            {
+                host
+            }
             _ => self.authority,
         }
     }

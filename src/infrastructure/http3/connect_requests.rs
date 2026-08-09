@@ -446,6 +446,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_response_pseudo_header_sent_by_index() {
+        // `:status` は静的テーブルの索引で送れる。名前を引けないと通常
+        // フィールドとして数えられ、RFC 9114 §4.3.3 の判定を素通りする。
+        let mut buffer = [0u8; REQUEST_BUFFER_LEN];
+        let written = {
+            let mut writer = Writer::new(&mut buffer);
+            encode_section_prefix(&mut writer).expect("room");
+            // 疑似ヘッダの並びの中に置く。順序違反ではなく「要求に載ってはならない
+            // 疑似ヘッダ」として弾かれること。表に無いと空の名前になり、通常
+            // フィールドとして数えられて素通りする。
+            for (name, value) in well_formed_lines() {
+                if name == "origin" {
+                    // 索引 63 は `:status: 100`。
+                    encode_indexed_field(63, &mut writer).expect("room");
+                }
+                crate::infrastructure::codecs::qpack::encode_literal_field(
+                    name, value, &mut writer,
+                )
+                .expect("room");
+            }
+            writer.to_position()
+        };
+
+        assert!(matches!(
+            parse_connect_request(&buffer[..written]),
+            Err(Error::Http3(Http3ErrorCode::MessageError))
+        ));
+    }
+
+    #[test]
     fn rejects_an_undefined_pseudo_header() {
         // RFC 9114 §4.3.3。
         let mut lines = well_formed_lines();

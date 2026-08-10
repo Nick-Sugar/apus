@@ -81,6 +81,11 @@ pub struct ConnectRequest {
     /// `:protocol`。拡張 CONNECT でなければ [`None`]。
     pub protocol: Option<String>,
     /// `:authority`。
+    ///
+    /// **本クレートは照合しない。** SNI とも証明書とも突き合わせていないので、
+    /// ここに入るのは「相手がそう名乗った」以上の意味を持たない。仮想ホストで
+    /// 振り分けるなら、自分が持つ名前の一覧と突き合わせること。突き合わせないと、
+    /// 1 つの証明書で受けている別のホスト向けの経路へ入り込める。
     pub authority: String,
     /// `:path`。
     pub path: String,
@@ -217,17 +222,31 @@ fn claim_once(slot: &mut bool) -> Result<()> {
     Ok(())
 }
 
-/// フィールド値として通してよい文字だけかを確かめる。
+/// フィールド値として通してよい中身かを確かめる。
 ///
-/// RFC 9114 §4.1.2 は、制御文字を含むフィールドを不正なメッセージとして
-/// 扱うことを求める。UTF-8 として読めるだけでは足りない。改行や NUL を通すと、
-/// 受け取った `:path` や `origin` をそのまま記録した応用でログ注入が成立する。
+/// 2 つ見る。
 ///
-/// 水平タブは許される (RFC 9110 §5.5)。それ以外の C0 と DEL は弾く。
+/// **制御文字を含まないこと。** RFC 9114 §4.1.2 は「フィールド名や値に不正な
+/// 文字を含む」ものを不正なメッセージに数える。UTF-8 として読めるだけでは
+/// 足りない。改行や NUL を通すと、受け取った `:path` や `origin` をそのまま
+/// 記録した応用でログ注入が成立する。値の**途中**の水平タブは許す。
+///
+/// **前後に空白を持たないこと。** RFC 9110 §5.5 の ABNF は
+/// `field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ]` で、
+/// 前後が空白の値はそもそも field-value として成り立たない。同節は
+/// 「フィールド値は前後の空白を含まない。ある版の HTTP がそれを許す場合、
+/// 解析側は評価の前に取り除かなければならない」と述べる。
+///
+/// **ここでは取り除かずに弾く。** RFC 9114 §4.1.2 は空白を明示的に挙げて
+/// いないので、これは要求より厳しい。理由は、取り除く実装と取り除かない実装で
+/// 同じバイト列の意味が変わるため。`origin` を照合する側と中継する側で判断が
+/// 割れる余地を残さない。黙って書き換えて渡すより、受け取らないほうがよい。
 fn accepts_field_value(value: &str) -> bool {
-    !value
-        .bytes()
-        .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
+    let bytes = value.as_bytes();
+    if matches!(bytes.first(), Some(b' ' | b'\t')) || matches!(bytes.last(), Some(b' ' | b'\t')) {
+        return false;
+    }
+    !bytes.iter().any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
 }
 
 /// 通常フィールドを 1 つ書き込む。知らないヘッダは無視する。
@@ -495,11 +514,36 @@ mod tests {
     }
 
     #[test]
-    fn keeps_accepting_a_horizontal_tab() {
-        // 水平タブはフィールド値として正当 (RFC 9110 §5.5)。弾きすぎない。
+    fn keeps_accepting_a_horizontal_tab_inside_a_value() {
+        // 値の途中の空白は field-content に含まれる (RFC 9110 §5.5)。弾きすぎない。
         assert!(accepts_field_value("a\tb"));
+        assert!(accepts_field_value("a b"));
         assert!(accepts_field_value(""));
         assert!(!accepts_field_value("a\nb"));
+    }
+
+    #[test]
+    fn refuses_a_value_padded_with_whitespace() {
+        // 前後の空白は field-value として成り立たない (RFC 9110 §5.5 の ABNF)。
+        // 取り除く実装と取り除かない実装で同じバイト列の意味が変わるので、
+        // 書き換えて渡すのではなく受け取らない。
+        assert!(!accepts_field_value(" https://example.com"));
+        assert!(!accepts_field_value("https://example.com "));
+        assert!(!accepts_field_value("\thttps://example.com"));
+        assert!(!accepts_field_value("https://example.com\t"));
+        assert!(!accepts_field_value(" "));
+    }
+
+    #[test]
+    fn rejects_an_origin_padded_with_whitespace() {
+        // 照合する側が trim する応用では、素通りさせると意味が変わる。
+        let mut lines = well_formed_lines();
+        lines.retain(|(name, _)| *name != "origin");
+        lines.push(("origin", " https://example.com"));
+        assert!(matches!(
+            parse_connect_request(&build_section(&lines)),
+            Err(Error::Http3(Http3ErrorCode::MessageError))
+        ));
     }
 
     #[test]

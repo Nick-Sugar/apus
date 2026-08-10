@@ -181,6 +181,13 @@ async fn route_request(incoming: IncomingSession) {
         let _ = incoming.reject(404).await;
         return;
     }
+    // `:authority` も相手が名乗った値でしかない。本クレートは SNI とも証明書とも
+    // 突き合わせないので、仮想ホストで分けるなら応用側で確かめる。
+    if request.authority != AUTHORITY {
+        println!("refused      authority {:?}", request.authority);
+        let _ = incoming.reject(421).await;
+        return;
+    }
     if !accepts_origin(request.origin.as_deref()) {
         println!("refused      origin {:?}", request.origin);
         let _ = incoming.reject(403).await;

@@ -55,6 +55,18 @@ pub const SETUP_DEADLINE: Duration = Duration::from_secs(10);
 /// 並べるだけでタスクを積み上げられる。超えたぶんは握手の前に断る。
 pub const MAX_CONCURRENT_SETUPS: usize = 256;
 
+/// アドレス検証 (Retry) を始める空き枠の数。
+///
+/// **常には掛けない。** Retry は 1 往復ぶん余計にかかるので、常時にすると正規の
+/// 接続がすべて遅くなる。空きが半分を切ってから掛ければ、平時は速いまま、
+/// 詰め込まれたときだけ確かめる形になる。RFC 9000 §8.1.2 が想定する使い方。
+///
+/// 常時掛けたい場合はこの値を [`MAX_CONCURRENT_SETUPS`] にする。
+pub const RETRY_THRESHOLD: usize = MAX_CONCURRENT_SETUPS / 2;
+
+// 閾値が上限を超えると常時 Retry になる。意図せずそうならないよう固定する。
+const _: () = assert!(RETRY_THRESHOLD <= MAX_CONCURRENT_SETUPS);
+
 /// WebTransport のサーバ。
 #[derive(Debug, Clone)]
 pub struct WebTransportServer {
@@ -151,10 +163,23 @@ impl WebTransportServer {
     /// 初期化を別のタスクへ逃がす。
     fn begin_setup(&self, incoming: quinn::Incoming) {
         let Ok(permit) = Arc::clone(&self.setups).try_acquire_owned() else {
-            // 進行中が多すぎる。握手する前に断る。
-            incoming.refuse();
+            refuse_politely(incoming);
             return;
         };
+        // 枠が減ってきたら、握手を始める前に送信元アドレスを確かめる。
+        //
+        // 上限を置いただけでは、送信元を詐称した Initial を並べるだけでその上限を
+        // 埋められる。実在しないアドレス相手の TLS 握手を抱えることになり、
+        // 埋まったあとは正規の相手が断られる。**上限そのものが枯渇の対象になる。**
+        // Retry (RFC 9000 §8.1.2) がまさにこれを防ぐ機構。
+        if !incoming.remote_address_validated()
+            && self.setups.available_permits() < RETRY_THRESHOLD
+        {
+            drop(permit);
+            // 検証済みのアドレスには Retry を掛けられないので、先に確かめている。
+            let _ = incoming.retry();
+            return;
+        }
         let finished = self.finished.clone();
         let max_sessions = self.max_sessions;
         drop(tokio::spawn(async move {
@@ -170,6 +195,19 @@ impl WebTransportServer {
     pub async fn shutdown(&self) {
         self.transport.shutdown().await;
     }
+}
+
+/// 枠が無いときの断り方を選ぶ。
+///
+/// 検証済みのアドレスには `CONNECTION_CLOSE` を返す。相手はすぐ諦められる。
+/// **未検証のアドレスには何も返さない。** 返すと、送信元を詐称した相手が、
+/// こちらに任意の宛先へパケットを送らせられる (反射の踏み台になる)。
+fn refuse_politely(incoming: quinn::Incoming) {
+    if incoming.remote_address_validated() {
+        incoming.refuse();
+        return;
+    }
+    incoming.ignore();
 }
 
 /// 握手を終えてから HTTP/3 の初期化まで進める。

@@ -71,7 +71,7 @@ pub async fn read_frame_body(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> 
 ///
 /// 確保を実際の受信に追従させれば、相手が握らせられる量は相手が送った量で
 /// 頭打ちになる。
-async fn read_exactly(stream: &mut quinn::RecvStream, length: usize) -> Result<Vec<u8>> {
+pub async fn read_exactly(stream: &mut quinn::RecvStream, length: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     let mut scratch = [0u8; READ_CHUNK_LEN];
     while body.len() < length {

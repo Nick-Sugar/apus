@@ -21,7 +21,7 @@ use crate::infrastructure::codecs::buffers::Writer;
 use crate::infrastructure::codecs::capsules::{
     Capsule, CloseSession, capsule_types, decode_close_session, encode_capsule,
 };
-use crate::infrastructure::http3::readers::read_var_int;
+use crate::infrastructure::http3::readers::{read_exactly, read_var_int};
 use crate::infrastructure::codecs::http3_frames::{
     encode_web_transport_stream_header, encode_web_transport_unidirectional_header,
 };
@@ -512,9 +512,9 @@ async fn read_close_capsule_value(
     if length > MAX_CLOSE_CAPSULE_LEN {
         return Err(Error::Closed);
     }
-    let mut value = vec![0u8; length];
-    connect_recv.read_exact(&mut value).await?;
-    Ok(value)
+    // 確保は受信量に追従させる。上限が 4 KiB でも、申告だけでセッションごとに
+    // 掴ませられる形は残す理由がない。
+    read_exactly(connect_recv, length).await
 }
 
 /// 値を長さぶん読み捨てる。確保はしない。

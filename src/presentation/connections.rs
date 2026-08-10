@@ -498,10 +498,12 @@ impl WebTransportConnection {
     /// だけでは足りない。受け入れ待ちのぶんも足して見る。
     fn try_reserve_session_slot(&self) -> Option<ReservedSlot> {
         let limit = self.to_session_limit();
-        let registered = self.count_sessions();
         self.inner
             .reserved
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+                // 台帳は錠の中で読み直す。外で 1 度読むと、その隙に `accept` が
+                // 終わったとき (登録 +1、予約 −1) 合計が実際より少なく出る。
+                let registered = self.count_sessions();
                 (registered.saturating_add(reserved) < limit).then_some(reserved + 1)
             })
             .ok()?;

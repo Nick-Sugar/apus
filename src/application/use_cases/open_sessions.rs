@@ -34,6 +34,12 @@ pub const DEFAULT_MAX_SESSIONS: u64 = 1;
 /// ため、ここで頭を打つ。既知の設定は 6 つ、GREASE が数個混じっても足りる。
 const MAX_SETTINGS_ENTRIES: usize = 32;
 
+/// HTTP/3 で予約された SETTINGS 識別子 (RFC 9114 §7.2.4.1)。
+///
+/// HTTP/2 で定義され、HTTP/3 に対応するものが無いもの。受け取ったら
+/// `H3_SETTINGS_ERROR` で接続を落とす。
+const RESERVED_SETTINGS: [u64; 4] = [0x02, 0x03, 0x04, 0x05];
+
 /// 相手の SETTINGS から読み取った対応状況。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PeerCapabilities {
@@ -119,6 +125,12 @@ pub fn read_peer_capabilities(entries: &[u8]) -> Result<PeerCapabilities> {
             return Err(Error::Http3(Http3ErrorCode::SettingsError));
         }
         seen.push(identifier);
+        // HTTP/2 から予約された識別子は「送ってはならず、受け取ったら接続エラー」
+        // (RFC 9114 §7.2.4.1)。黙って無視すると、HTTP/2 の設定をそのまま流す
+        // 壊れた相手や中継を通してしまう。
+        if RESERVED_SETTINGS.contains(&identifier) {
+            return Err(Error::Http3(Http3ErrorCode::SettingsError));
+        }
         match identifier {
             settings::ENABLE_CONNECT_PROTOCOL => capabilities.accepts_extended_connect = value == 1,
             settings::H3_DATAGRAM => capabilities.accepts_datagrams = value == 1,
@@ -301,6 +313,27 @@ mod tests {
             read_peer_capabilities(&buffer[..written]),
             Err(Error::Http3(Http3ErrorCode::SettingsError))
         ));
+    }
+
+    #[test]
+    fn rejects_settings_reserved_for_http2() {
+        // RFC 9114 §7.2.4.1 は「送ってはならず、受け取ったら H3_SETTINGS_ERROR」
+        // と定める。黙って無視すると、HTTP/2 の設定を流す壊れた相手を通す。
+        for reserved in RESERVED_SETTINGS {
+            let entries = [(settings::H3_DATAGRAM, 1), (reserved, 1)];
+            let mut buffer = [0u8; 64];
+            let mut writer = Writer::new(&mut buffer);
+            encode_settings(&entries, &mut writer).expect("room");
+            let written = writer.to_position();
+
+            assert!(
+                matches!(
+                    read_peer_capabilities(&buffer[..written]),
+                    Err(Error::Http3(Http3ErrorCode::SettingsError))
+                ),
+                "{reserved:#x} must be a connection error"
+            );
+        }
     }
 
     #[test]

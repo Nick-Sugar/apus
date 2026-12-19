@@ -1102,4 +1102,25 @@ mod tests {
         assert_eq!(lines[0].value.as_ref(), b"Mozilla/5.0", "the value is still readable");
         assert_eq!(lines[1].value.as_ref(), b"https");
     }
+
+    // 性質テスト (#21)。相手が送るバイト列は任意なので、決め打ちの例だけでなく
+    // 生成した入力で「panic しない」「符号化して戻せば元に戻る」を確かめる。
+    proptest::proptest! {
+        #[test]
+        fn decodes_any_field_lines_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            let mut reader = Reader::new(&bytes);
+            while !reader.is_empty() {
+                let before = reader.to_position();
+                if decode_field_line(&mut reader).is_err() {
+                    break;
+                }
+                proptest::prop_assert!(reader.to_position() > before);
+            }
+        }
+
+        #[test]
+        fn finds_a_status_in_any_block_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            let _ = find_status(&bytes);
+        }
+    }
 }

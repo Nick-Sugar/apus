@@ -371,4 +371,38 @@ mod tests {
         assert_eq!(capsules.len(), 2);
         assert_eq!(capsules[0], Capsule::DrainSession);
     }
+
+    // 性質テスト (#21)。相手が送るバイト列は任意なので、決め打ちの例だけでなく
+    // 生成した入力で「panic しない」「符号化して戻せば元に戻る」を確かめる。
+    proptest::proptest! {
+        #[test]
+        fn decodes_any_bytes_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            let mut reader = Reader::new(&bytes);
+            while !reader.is_empty() && decode_capsule(&mut reader).is_ok() {}
+        }
+
+        #[test]
+        fn round_trips_a_close_capsule(code in proptest::num::u32::ANY, reason in "\\PC{0,200}") {
+            // 1024 バイトを超える理由は書けない (同節)。超えない範囲で往復させる。
+            proptest::prop_assume!(reason.len() <= MAX_CLOSE_REASON_LEN);
+            let capsule = Capsule::CloseSession(CloseSession { error_code: code, reason: &reason });
+            let mut buffer = vec![0u8; reason.len() + 32];
+            let mut writer = Writer::new(&mut buffer);
+            encode_capsule(&capsule, &mut writer).expect("encodes");
+            let written = writer.to_position();
+            let mut reader = Reader::new(&buffer[..written]);
+            proptest::prop_assert_eq!(decode_capsule(&mut reader).expect("decodes"), capsule);
+        }
+
+        #[test]
+        fn round_trips_any_datagram_capsule(payload in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            let capsule = Capsule::Datagram { payload: &payload };
+            let mut buffer = vec![0u8; payload.len() + 16];
+            let mut writer = Writer::new(&mut buffer);
+            encode_capsule(&capsule, &mut writer).expect("encodes");
+            let written = writer.to_position();
+            let mut reader = Reader::new(&buffer[..written]);
+            proptest::prop_assert_eq!(decode_capsule(&mut reader).expect("decodes"), capsule);
+        }
+    }
 }

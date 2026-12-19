@@ -1063,4 +1063,42 @@ mod tests {
             assert_eq!(find_status(block).expect("has status"), status);
         }
     }
+
+    // 性質テスト (#21)。相手が送るバイト列は任意なので、決め打ちの例だけでなく
+    // 生成した入力で「panic しない」「符号化して戻せば元に戻る」を確かめる。
+    proptest::proptest! {
+        #[test]
+        fn parses_any_block_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..512)) {
+            let _ = super::parse_connect_request(&bytes);
+        }
+
+        #[test]
+        fn reads_back_every_connect_request_it_writes(
+            authority in "[a-z0-9.-]{1,30}(:[0-9]{1,5})?",
+            path in "/[a-zA-Z0-9/._~%-]{0,40}",
+            origin in proptest::option::of("https://[a-z]{1,10}\\.example(:[0-9]{1,5})?"),
+            protocols in proptest::collection::vec("[a-z0-9-]{1,10}", 0..4),
+        ) {
+            use crate::application::use_cases::open_sessions::{SessionRequest, encode_connect_frame};
+            use crate::infrastructure::codecs::buffers::Reader;
+            use crate::infrastructure::codecs::http3_frames::{Http3Frame, decode_http3_frame};
+            let protocols: Vec<&str> = protocols.iter().map(String::as_str).collect();
+            let request = SessionRequest {
+                authority: &authority,
+                path: &path,
+                origin: origin.as_deref(),
+                protocols: &protocols,
+            };
+            let frame = encode_connect_frame(&request).expect("encodes");
+            let mut reader = Reader::new(&frame);
+            let Http3Frame::Headers { block } = decode_http3_frame(&mut reader).expect("decodes") else {
+                return Err(proptest::test_runner::TestCaseError::fail("not HEADERS"));
+            };
+            let parsed = super::parse_connect_request(block).expect("parses");
+            proptest::prop_assert_eq!(parsed.authority, authority);
+            proptest::prop_assert_eq!(parsed.path, path);
+            proptest::prop_assert_eq!(parsed.origin, origin);
+            proptest::prop_assert_eq!(parsed.available_protocols, protocols);
+        }
+    }
 }

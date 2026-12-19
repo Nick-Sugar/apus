@@ -156,4 +156,26 @@ mod tests {
         let mut buffer = [0u8; 1];
         assert_eq!(encode_var_int(value, &mut buffer), Err(CodecError::BufferTooSmall));
     }
+
+    // 性質テスト (#21)。相手が送るバイト列は任意なので、決め打ちの例だけでなく
+    // 生成した入力で「panic しない」「符号化して戻せば元に戻る」を確かめる。
+    proptest::proptest! {
+        #[test]
+        fn round_trips_every_var_int(value in 0u64..(1 << 62)) {
+            let value = VarInt::try_from_u64(value).expect("in range");
+            let mut buffer = [0u8; 8];
+            let written = encode_var_int(value, &mut buffer).expect("fits");
+            let (decoded, read) = decode_var_int(&buffer[..written]).expect("decodes");
+            proptest::prop_assert_eq!(decoded, value);
+            proptest::prop_assert_eq!(read, written);
+        }
+
+        #[test]
+        fn decodes_any_bytes_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..16)) {
+            if let Ok((_, read)) = decode_var_int(&bytes) {
+                proptest::prop_assert!(read <= bytes.len());
+                proptest::prop_assert_eq!(read, measure_encoded_len_of(bytes[0]));
+            }
+        }
+    }
 }

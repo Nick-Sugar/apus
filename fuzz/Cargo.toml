@@ -1,0 +1,54 @@
+# 復号器の fuzz (#21)。相手が送るバイト列を解く関数を、カバレッジを頼りに叩く。
+#
+# 本体とは別 crate。`[workspace]` を空で持たせて本体のワークスペースから外し、
+# 本体の `cargo test` と公開物に入れない (`../Cargo.toml` の `exclude`)。
+# 回し方は CLAUDE.md の「復号器は生成した入力で叩く」。CI では `.github/workflows/fuzz.yml` が週次で回す。
+[package]
+name = "apus-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+apus = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "http3_frames"
+path = "fuzz_targets/http3_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capsules"
+path = "fuzz_targets/capsules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qpack"
+path = "fuzz_targets/qpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "huffman"
+path = "fuzz_targets/huffman.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "structured_fields"
+path = "fuzz_targets/structured_fields.rs"
+test = false
+doc = false
+bench = false

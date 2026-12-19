@@ -487,4 +487,49 @@ mod tests {
         encode_web_transport_unidirectional_header(session_id, &mut writer).expect("room");
         assert_eq!(writer.peek_written(), &[0x40, 0x54, 0x08]);
     }
+
+    // 性質テスト (#21)。相手が送るバイト列は任意なので、決め打ちの例だけでなく
+    // 生成した入力で「panic しない」「符号化して戻せば元に戻る」を確かめる。
+    fn frame_strategy() -> impl proptest::strategy::Strategy<Value = (u8, Vec<u8>, u64)> {
+        use proptest::prelude::*;
+        (0u8..6, proptest::collection::vec(any::<u8>(), 0..64), 0u64..(1 << 62))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn decodes_any_bytes_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            let mut reader = Reader::new(&bytes);
+            while !reader.is_empty() {
+                let before = reader.to_position();
+                if decode_http3_frame(&mut reader).is_err() {
+                    break;
+                }
+                // 1 フレーム読めたら必ず進む。進まないと呼び出し側の繰り返しが止まらない。
+                proptest::prop_assert!(reader.to_position() > before);
+            }
+        }
+
+        #[test]
+        fn round_trips_every_frame((kind, payload, number) in frame_strategy()) {
+            let frame = match kind {
+                0 => Http3Frame::Data { payload: &payload },
+                1 => Http3Frame::Headers { block: &payload },
+                2 => Http3Frame::Settings { entries: &payload },
+                3 => Http3Frame::GoAway { identifier: number },
+                4 => Http3Frame::MaxPushId { identifier: number },
+                _ => {
+                    // 予約型と、意味のある型は Unknown にならない。GREASE の形 (0x1f*N+0x21) で作る。
+                    let frame_type = 0x21 + 0x1f * (number % (1 << 50));
+                    Http3Frame::Unknown { frame_type, payload: &payload }
+                }
+            };
+            let mut buffer = vec![0u8; payload.len() + 32];
+            let mut writer = Writer::new(&mut buffer);
+            encode_http3_frame(&frame, &mut writer).expect("encodes");
+            let written = writer.to_position();
+            let mut reader = Reader::new(&buffer[..written]);
+            proptest::prop_assert_eq!(decode_http3_frame(&mut reader).expect("decodes"), frame);
+            proptest::prop_assert!(reader.is_empty());
+        }
+    }
 }

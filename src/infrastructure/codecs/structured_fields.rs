@@ -480,4 +480,22 @@ mod tests {
             assert!(serialize_string_item(hostile).is_err(), "{hostile:?}");
         }
     }
+
+    // 性質テスト (#21)。相手が送るバイト列は任意なので、決め打ちの例だけでなく
+    // 生成した入力で「panic しない」「符号化して戻せば元に戻る」を確かめる。
+    proptest::proptest! {
+        #[test]
+        fn parses_any_bytes_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..128)) {
+            let _ = parse_string_list(&bytes);
+            let _ = parse_string_item(&bytes);
+        }
+
+        #[test]
+        fn round_trips_a_string_list(values in proptest::collection::vec("[ -~]{0,16}", 0..6)) {
+            // sf-string に入るのは印字可能な ASCII だけ (RFC 9651 §3.3.3)。
+            let borrowed: Vec<&str> = values.iter().map(String::as_str).collect();
+            let serialized = serialize_string_list(&borrowed).expect("printable ASCII");
+            proptest::prop_assert_eq!(parse_string_list(serialized.as_bytes()), Some(values));
+        }
+    }
 }

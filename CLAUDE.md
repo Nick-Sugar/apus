@@ -61,6 +61,23 @@ QUIC のパケットやフレーム、TLS の鍵スケジュール、証明書�
   使うと、仕様の取り違えが両側で相殺されて検出できない。
 - 各モジュール末尾の `#[cfg(test)] mod tests` に置く。結合テストのみ `tests/`。
 
+### 復号器は生成した入力で叩く (#21)
+
+相手が送るバイト列を解く関数 (フレーム、カプセル、QPACK、ハフマン、Structured
+Fields、拡張 CONNECT) は、決め打ちの例だけでは足りない。2 段で叩いている。
+
+- **性質テスト (proptest)。** 各モジュールの `mod tests` の末尾。「任意の入力で
+  panic しない」「読めたら 1 つ以上進む」「符号化して戻せば元に戻る」。
+  `cargo test` に入るので CI で毎回回る。
+- **fuzz (cargo-fuzz、nightly)。** `fuzz/` の別 crate。同じ関数を、カバレッジを
+  頼りに入力を育てながら長く回す。`fuzz.yml` が週次で 1 ターゲット 10 分、
+  復号器を触った PR で 1 分。手元では
+  `cargo +nightly fuzz run qpack -- -max_total_time=60` (Linux か macOS)。
+
+**復号器を足したら両方に足す。** 往復の性質は「符号化器が書けるものは復号器が
+読める」ことしか言わない。両方が同じ誤解をしていれば通るので、仕様との照合は
+相変わらず決め打ちの例と手書きの相手の仕事。
+
 ## 環境の落とし穴
 
 - **PowerShell でソースを書き換えない。** PS 5.1 の `Get-Content` / `Set-Content` は
@@ -721,6 +738,7 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
 | `ci.yml` | `cargo clippy -D warnings`、`cargo test --all-targets`、`cargo test --doc`、`cargo doc` (`-D warnings`)、release ビルド、`cargo package --no-verify` | push (master) と PR |
 | `audit.yml` | `cargo audit --deny warnings` | push (master)、PR、毎週月曜 |
 | `release.yml` | 版の照合、`cargo test`、`cargo publish` | `v*` の tag |
+| `fuzz.yml` | `cargo fuzz run` (5 ターゲット、nightly) | 毎週月曜、復号器か `fuzz/` を触った PR |
 
 - **`ci.yml` が無いと、仕様違反を固定した結合テストが 1 度も回らない。** 実際に
   無かった。回らないテストは防波堤にならない。
@@ -730,7 +748,7 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
   `package-lock.json` を追跡しているぶん放置すると古びるので、**手で
   `npm audit` を回すこと。** 戻すなら検出 (`audit.yml`) と更新 (`dependabot.yml`)
   を対で足す。
-- **`sample/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
+- **`sample/` と `fuzz/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
   `ci.yml` の `cargo package --no-verify` が中身を見ている。組み直しは省いてよい
   — 詰めたものが組めるかは `cargo publish` が上げる前に必ず見る。
 - **action は commit で固定する。** `@v4` はタグ、`dtolnay/rust-toolchain@stable` に

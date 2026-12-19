@@ -14,7 +14,7 @@ categories = ["network-programming"]
 # 全部入れるので、外さないと `sample/nextjs/package-lock.json` (数百 KB) や
 # `node_modules` を生む一式まで一緒に上がる。使う側が取るのはクレートであって
 # リポジトリではない。`ci.yml` の `cargo package` が中身を見ている。
-exclude = ["/sample", "/.github", "/.claude"]
+exclude = ["/sample", "/fuzz", "/.github", "/.claude"]
 
 [dependencies]
 # QUIC トランスポート。TLS は rustls、ランタイムは tokio。
@@ -37,6 +37,8 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 # 結合テストに使う自己署名証明書を作る。見本のサーバは `sample/server/` の別 crate。
 rcgen = "0.14"
+# 復号器の性質テスト。生成した入力で panic しないこと・往復で戻ることを見る (#21)。
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = "z"

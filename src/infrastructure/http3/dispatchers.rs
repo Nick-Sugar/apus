@@ -85,8 +85,15 @@ const REQUEST_PREAMBLE_DEADLINE: core::time::Duration = core::time::Duration::fr
 /// SETTINGS はここに入れない。1 本目は確立時に読み終えているので、
 /// [`drain_control_stream`] へ届く SETTINGS は必ず 2 本目 (§7.2.4) で、
 /// 判定の理由が別になる。
-const FRAMES_FORBIDDEN_ON_CONTROL: [u64; 3] =
-    [frame_types::DATA, frame_types::HEADERS, frame_types::PUSH_PROMISE];
+///
+/// `WT_STREAM` (0x41) も入れる。双方向ストリームの始端以外で受け取ったら
+/// `H3_FRAME_UNEXPECTED` の接続エラー (draft-ietf-webtrans-http3-17 §4.3)。
+const FRAMES_FORBIDDEN_ON_CONTROL: [u64; 4] = [
+    frame_types::DATA,
+    frame_types::HEADERS,
+    frame_types::PUSH_PROMISE,
+    WEBTRANSPORT_BIDIRECTIONAL_SIGNAL,
+];
 
 /// 要求ストリームの先頭で受け取ってはならないフレーム型。
 ///
@@ -98,18 +105,24 @@ const FRAMES_FORBIDDEN_ON_CONTROL: [u64; 3] =
 ///   `MAX_PUSH_ID` (§7.2.7) — いずれも制御ストリームにしか載らない。
 /// - `PUSH_PROMISE` (§7.2.5) — サーバが受け取ってはならない。本クレートは
 ///   `MAX_PUSH_ID` を 1 度も送らないので、どちらの役でも受け取れば違反。
+/// - `WT_STREAM` (0x41) — "other than as the very first bytes sent by the
+///   initiator of a bidirectional stream" は `H3_FRAME_UNEXPECTED`
+///   (draft-ietf-webtrans-http3-17 §4.3。-16 までは `H3_FRAME_ERROR`)。始端の
+///   0x41 は [`classify_bidirectional`] が先に取るので、ここへ来るのは途中のもの
+///   — GREASE の後ろ、HEADERS の後ろ、自分が開いた CONNECT ストリームの応答。
 ///
 /// **要求ストリームの型は [`read_frame`] を通らない。** 双方向ストリームの
 /// 振り分けは WebTransport の信号値かどうかを見るために先頭の可変長整数を自分で
 /// 読むので、[`RESERVED_FRAME_TYPES`] を弾く判定がそこだけ効かない。読む場所が
 /// 増えるたびに漏れる形なので、ここに置いて閉じる。
-const FRAMES_FORBIDDEN_ON_REQUEST: [u64; 6] = [
+const FRAMES_FORBIDDEN_ON_REQUEST: [u64; 7] = [
     frame_types::DATA,
     frame_types::CANCEL_PUSH,
     frame_types::SETTINGS,
     frame_types::PUSH_PROMISE,
     frame_types::GOAWAY,
     frame_types::MAX_PUSH_ID,
+    WEBTRANSPORT_BIDIRECTIONAL_SIGNAL,
 ];
 
 /// セッション 1 つが溜められるデータグラムの数。
@@ -1044,7 +1057,7 @@ mod tests {
         // よいものまで巻き込む。
         assert_eq!(
             FRAMES_FORBIDDEN_ON_CONTROL,
-            [frame_types::DATA, frame_types::HEADERS, frame_types::PUSH_PROMISE]
+            [frame_types::DATA, frame_types::HEADERS, frame_types::PUSH_PROMISE, 0x41]
         );
         for allowed in [frame_types::CANCEL_PUSH, frame_types::GOAWAY, frame_types::MAX_PUSH_ID] {
             assert!(
@@ -1107,6 +1120,8 @@ mod tests {
                 "{reserved:#x} must close the connection"
             );
         }
+        // 始端以外の WT_STREAM (draft-ietf-webtrans-http3-17 §4.3)。
+        assert_eq!(inspect_request_frame(0x41), Err(Http3ErrorCode::FrameUnexpected));
         // 拡張 CONNECT はここを通る。弾いたらセッションが 1 本も張れない。
         assert_eq!(inspect_request_frame(frame_types::HEADERS), Ok(()));
         // 知らない型は無視してよい (同 §9)。弾きすぎると GREASE を送る相手で落ちる。

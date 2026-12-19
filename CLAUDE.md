@@ -147,10 +147,16 @@ draft-16 §5。勘定は `domain/entities/flow_controls.rs` (quinn を知らな�
 ## 畳む単位を取り違えない
 
 参照する版を明記すること。WebTransport over HTTP/3 はまだ Internet-Draft で、
-節番号も規範語も版で動く。**現在参照しているのは draft-ietf-webtrans-http3-16。**
+節番号も規範語も版で動く。**現在参照しているのは draft-ietf-webtrans-http3-17**
+(2026-11-02、WG Last Call)。-16 からの差で本クレートに効いたのは §4.3 だけ —
+始端以外の `WT_STREAM` (0x41) が `H3_FRAME_ERROR` から `H3_FRAME_UNEXPECTED` に
+変わり、要求・制御ストリームの禁止表に入れた。0-RTT まわり (§3.2) は 0-RTT を
+使わないので該当しない。フロー制御の「初期値と比べる」(§5.6.2、§5.6.4) は
+-17 で明文化されたが、既にそう実装していた。
 
 ただし**ワイヤに出す SETTINGS は -16 に合わせていない。** 合わせると今日の
-ブラウザと通信できなくなる。-16 は `SETTINGS_WT_ENABLED` (0x2c7cf000) を登録し、
+ブラウザと通信できなくなる。-16 は `SETTINGS_WT_ENABLED` (0x2c7cf000、-17 では
+0x20b8933b) を登録し、
 `WEBTRANSPORT_MAX_SESSIONS` (0xc671706a) を落として §5.2 の 429 方式に移したが、
 実測した Chromium 141 が送るのは draft-02 の `ENABLE_WEBTRANSPORT` (0x2b603742)
 だけ。**仕様の最新版と、相手が実装している版は別物**として扱うこと。

@@ -77,8 +77,9 @@ pub mod settings {
     /// おらず、これが無い相手を「WebTransport 非対応」と判断して
     /// `ERR_METHOD_NOT_SUPPORTED` で打ち切る。両方出すのが唯一通る道。
     ///
-    /// draft-16 §9.2 はさらに別の `SETTINGS_WT_ENABLED` (0x2c7cf000) を登録して
-    /// いるが、実測したブラウザはまだ出さない。出す相手が現れたら足す。
+    /// draft-17 §9.2 はさらに別の `SETTINGS_WT_ENABLED` (0x20b8933b、-16 では
+    /// 0x2c7cf000) を登録しているが、実測したブラウザはまだ出さない。出す相手が
+    /// 現れたら足す。**版ごとに値が変わる** (同 §7.1) ので、足すときは版を確かめる。
     pub const ENABLE_WEBTRANSPORT: u64 = 0x2b60_3742;
     /// 相手が 1 セッションに開いてよい単方向ストリーム数の初期値
     /// (draft-ietf-webtrans-http3-16 §5.5.1、§9.2 "Value: 0x2b64")。既定は 0。

@@ -763,11 +763,8 @@ impl WebTransportConnection {
     /// 見えず、外へ出した瞬間に線が緩む。
     fn draw_the_line(&self) {
         let proposed = self.inner.next_rejected.load(Ordering::Relaxed);
-        let _ = self.inner.refuse_from.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |existing| (proposed < existing).then_some(proposed),
-        );
+        // 下げる向きにしか動かさない。`fetch_min` がそのまま 1 つの原子操作になる。
+        self.inner.refuse_from.fetch_min(proposed, Ordering::Relaxed);
     }
 
     /// 自分が通知した GOAWAY の識別子を返す。まだなら [`None`]。
@@ -821,6 +818,9 @@ impl WebTransportConnection {
     /// 登録はセッションが成立するまで起きない (サーバは応用が
     /// [`IncomingSession::accept`] を呼ぶまで、クライアントは CONNECT の応答まで)
     /// ので、台帳の数だけでは足りない。成立待ちのぶんも足して見る。
+    // 新しい stable は `fetch_update` を `try_update` へ改名して非推奨にしたが、
+    // `try_update` は rust-version (1.87) に無い。上げるまでは旧名を使う。
+    #[allow(deprecated)]
     fn try_reserve_session_slot(&self, limit: usize) -> Option<ReservedSlot> {
         self.inner
             .reserved

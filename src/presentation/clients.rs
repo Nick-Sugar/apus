@@ -72,7 +72,7 @@ impl WebTransportClient {
         config: &SessionConfig<'_>,
     ) -> Result<Session> {
         let connection = self.connect_shared(address, config).await?;
-        connection.open_session(config.path, config.origin).await
+        connection.open_session_with_protocols(config.path, config.origin, config.protocols).await
     }
 
     /// 接続だけを張り、セッションは開かない。

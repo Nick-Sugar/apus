@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "rustport サンプル",
-  description: "ブラウザの WebTransport から rustport のサーバへ繋ぐ",
+  title: "apus サンプル",
+  description: "ブラウザの WebTransport から apus のサーバへ繋ぐ",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

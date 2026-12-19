@@ -18,11 +18,26 @@ use crate::application::use_cases::open_sessions::{
 use crate::domain::errors::{Error, Http3ErrorCode, Result};
 use crate::infrastructure::codecs::buffers::Writer;
 use crate::infrastructure::codecs::http3_frames::{frame_types, stream_types};
-use crate::infrastructure::http3::readers::{read_frame, read_var_int};
+use crate::infrastructure::http3::readers::{read_frame_within, read_var_int};
+use crate::infrastructure::http3::writers::write_all_within_deadline;
 use tokio::sync::mpsc;
 
 /// SETTINGS フレームを組み立てる作業バッファの大きさ。
 const SETTINGS_BUFFER_LEN: usize = 128;
+
+/// 相手の SETTINGS ペイロードとして受け入れる最大長。
+///
+/// **フレーム共通の 1 MiB を握手の入口で許す理由がない。** 設定は
+/// `(識別子, 値)` の組で、どちらも可変長整数なので 1 組は高々 16 バイト。受け入れる
+/// 組数は `MAX_SETTINGS_ENTRIES` (32) で頭を打つので、正当なペイロードは 512 バイトに
+/// 収まる。ここは**認証より手前**で、`MAX_CONCURRENT_SETUPS` 本ぶん並ぶ場所なので、
+/// 1 本あたりの確保が効いてくる。
+///
+/// 8 倍の余裕を取ってある。これを超える申告をする相手は、組数の上限でも弾かれる。
+const MAX_SETTINGS_LEN: usize = 4 * 1024;
+
+// 受け入れる組数ぶんは必ず入ること。入らないと、正当な SETTINGS を長さで弾く。
+const _: () = assert!(MAX_SETTINGS_LEN >= 16 * 32);
 
 /// SETTINGS より先に受け取ってよい単方向ストリームの数。
 ///
@@ -57,6 +72,11 @@ pub struct SettingsExchange {
 /// 制御ストリームを開き、SETTINGS を送る。
 ///
 /// 戻り値の送信ストリームは接続が終わるまで保持すること。
+///
+/// **ここは 2 通りの待ちを含む。** `open_uni` は相手が通知した単方向ストリームの
+/// 本数が尽きていれば待ち、書き込みは窓が開くまで待つ。どちらも相手が決めるので、
+/// 書き込みには期限を付け、`open_uni` ごと呼び出し側 (`initialise`) が期限で
+/// 囲っている。
 pub async fn open_control_stream(
     connection: &quinn::Connection,
     max_sessions: u64,
@@ -68,7 +88,7 @@ pub async fn open_control_stream(
     let written = writer.to_position();
 
     let mut stream = connection.open_uni().await?;
-    stream.write_all(&buffer[..written]).await?;
+    write_all_within_deadline(&mut stream, &buffer[..written]).await?;
     Ok(stream)
 }
 
@@ -124,8 +144,11 @@ fn spawn_type_reader(mut stream: quinn::RecvStream, sender: mpsc::UnboundedSende
 ///
 /// RFC 9114 §6.2.1 は制御ストリームの最初のフレームが SETTINGS であることを
 /// 要求する。違えば接続を落とすべき違反。
+///
+/// 上限は [`MAX_SETTINGS_LEN`] に絞る。フレーム共通の 1 MiB を、認証より手前で
+/// `MAX_CONCURRENT_SETUPS` 本ぶん並ぶ場所に許す理由がない。
 async fn read_settings_frame(stream: &mut quinn::RecvStream) -> Result<PeerCapabilities> {
-    let (frame_type, payload) = read_frame(stream).await?;
+    let (frame_type, payload) = read_frame_within(stream, MAX_SETTINGS_LEN).await?;
     if frame_type != frame_types::SETTINGS {
         return Err(Error::Http3(Http3ErrorCode::MissingSettings));
     }

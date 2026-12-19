@@ -1,0 +1,23 @@
+[package]
+name = "apus-sample-server"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.87"
+description = "sample/ の各言語が繋ぐ見本サーバ。apus 本体には含めない"
+publish = false
+
+# 本体のワークスペースに入れない。入れると本体の `cargo test` や `cargo package` が
+# 見本の依存まで解決し、ライブラリと見本の境界がまた曖昧になる。
+[workspace]
+
+[dependencies]
+apus = { path = "../.." }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "logging"] }
+# 自己署名証明書を作る。
+rcgen = "0.14"
+# rcgen の有効期間は `time` の型。ブラウザは 14 日を超える証明書を
+# `serverCertificateHashes` で受け付けないので、ここで縮める。
+time = { version = "0.3", default-features = false, features = ["std"] }
+# 証明書の SHA-256。ブラウザへ渡す指紋。quinn と rustls が既に使っている。
+ring = "0.17"

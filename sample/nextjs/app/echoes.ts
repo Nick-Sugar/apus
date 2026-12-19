@@ -7,7 +7,7 @@
  * 開き返す。
  */
 
-/** `cargo run --example browser_echo` が書き出す接続情報。 */
+/** `cargo run --manifest-path sample/server/Cargo.toml` が書き出す接続情報。 */
 export type Manifest = {
   url: string;
   fingerprint: string;
@@ -18,11 +18,16 @@ export async function readManifest(): Promise<Manifest> {
   const response = await fetch("/certificate.json", { cache: "no-store" });
   if (!response.ok) {
     throw new Error(
-      "public/certificate.json がない。先に cargo run --example browser_echo を動かすこと",
+      "public/certificate.json がない。先に cargo run --manifest-path sample/server/Cargo.toml を動かすこと",
     );
   }
   return (await response.json()) as Manifest;
 }
+
+/**
+ * SHA-256 の指紋を 16 進で表したときの長さ。
+ */
+const SHA256_HEX_LENGTH = 64;
 
 /**
  * 16 進の文字列をバイト列にする。
@@ -30,10 +35,20 @@ export async function readManifest(): Promise<Manifest> {
  * 戻り値を `Uint8Array<ArrayBuffer>` と明示する。裸の `Uint8Array` は
  * `SharedArrayBuffer` 由来かもしれない型になり、`BufferSource` として
  * 受け取ってもらえない。
+ *
+ * **形を確かめてから解く。** `Number.parseInt` は 16 進として読めない部分を
+ * `NaN` にし、`Uint8Array` への代入は `NaN` を 0 に丸める。壊れた指紋が黙って
+ * 別の指紋になるので、`serverCertificateHashes` に渡る値としては通せない。
+ * 照合には失敗する (安全側に倒れる) が、理由の分からない接続失敗になる。
  */
 export function decodeHex(hex: string): Uint8Array<ArrayBuffer> {
-  if (hex.length % 2 !== 0) {
-    throw new Error(`指紋の長さが奇数: ${hex.length}`);
+  if (hex.length !== SHA256_HEX_LENGTH) {
+    throw new Error(
+      `sha-256 の指紋は 16 進 ${SHA256_HEX_LENGTH} 文字。受け取ったのは ${hex.length} 文字`,
+    );
+  }
+  if (!/^[0-9a-f]+$/i.test(hex)) {
+    throw new Error("指紋に 16 進でない文字が混じっている");
   }
   const bytes = new Uint8Array(hex.length / 2);
   for (let index = 0; index < bytes.length; index += 1) {
@@ -211,7 +226,7 @@ async function countToEnd(stream: ReadableStream): Promise<number> {
 }
 
 /** ストリームを終わりまで読んで文字列にする。 */
-async function readToEnd(stream: ReadableStream): Promise<string> {
+export async function readToEnd(stream: ReadableStream): Promise<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let text = "";

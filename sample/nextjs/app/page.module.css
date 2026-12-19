@@ -98,6 +98,19 @@
   color: inherit;
 }
 
+.routes input {
+  font: inherit;
+  padding: 0.4rem 0.7rem;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  background: transparent;
+  color: inherit;
+}
+
+.grow {
+  flex: 1;
+}
+
 .routes {
   display: flex;
   flex-wrap: wrap;

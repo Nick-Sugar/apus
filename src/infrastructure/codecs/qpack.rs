@@ -6,9 +6,10 @@
 //!
 //! # 制限
 //!
-//! 動的テーブルは扱わない。`QPACK_MAX_TABLE_CAPACITY` を通知しないので既定の 0 に
-//! なり、相手も動的テーブルを使えない (RFC 9204 §3.2.2)。そのためヘッダブロックが
-//! 相手の挿入待ちでブロックすることもない。
+//! 動的テーブルは扱わない。`QPACK_MAX_TABLE_CAPACITY` を 0 と明示して通知する
+//! (`open_sessions`) ので、相手も動的テーブルを使えない (RFC 9204 §3.2.2)。
+//! `QPACK_BLOCKED_STREAMS` も 0 なので、ヘッダブロックが相手の挿入待ちで
+//! ブロックすることもない。
 //!
 //! ハフマン符号は [`huffman_codes`] で扱う。送信は短くなるときだけハフマンにし、
 //! 受信はどちらも読める。
@@ -180,18 +181,32 @@ pub fn encode_named_field(
 }
 
 /// 名前も値もリテラルで書く。
+///
+/// 名前は [`accepts_field_name`] を通す。読む側で弾いている形を書く側で作れる
+/// ままにしない。
 pub fn encode_literal_field(
     name: &str,
     value: &str,
     writer: &mut Writer<'_>,
 ) -> Result<(), CodecError> {
+    if !accepts_field_name(name.as_bytes()) {
+        return Err(CodecError::MalformedField);
+    }
     // パターン `001` + N=0 + H + 3 ビット前置整数 (名前長)。
     write_literal(name.as_bytes(), 0b0010_0000, 0b0010_1000, 3, writer)?;
     encode_string(value, writer)
 }
 
 /// 文字列リテラルを書く。
+///
+/// **書く前に値を確かめる。** ここを通るのは `:authority`・`:path`・`origin` で、
+/// どれも応用が渡した値。相手から受けたものを転記する使い方もありうるので、
+/// 制御文字の載った値をこちらから送り出せる形にはしない。読む側
+/// ([`decode_field_line`]) と同じ規則を当てる。
 fn encode_string(value: &str, writer: &mut Writer<'_>) -> Result<(), CodecError> {
+    if !accepts_field_value(value.as_bytes()) {
+        return Err(CodecError::MalformedField);
+    }
     write_literal(value.as_bytes(), 0, 0x80, 7, writer)
 }
 
@@ -287,13 +302,33 @@ fn read_literal<'a>(
         return Ok(Cow::Borrowed(raw));
     }
     // ハフマンは最短 5 ビット/文字なので、復号後は最大で入力の 8/5 倍強になる。
-    let mut decoded = Vec::with_capacity(len * 8 / 5 + 1);
+    //
+    // **見積もりは飽和で計算する。** ここまで来た `len` は実際に読めたバイト数
+    // なので入力の大きさに縛られるが、[`FieldIterator`] は公開 API で、渡される
+    // ブロックの大きさは呼び出し側が決める。32 ビット標的で 512 MiB を超える
+    // ブロックを渡されると `len * 8` が溢れ、debug ビルドではそこで panic する。
+    // 見積もりを外しても伸ばせばよいだけなので、飽和させて先へ進む。
+    let mut decoded = Vec::with_capacity(len.saturating_mul(8) / 5 + 1);
     huffman_codes::decode(raw, &mut decoded)?;
     Ok(Cow::Owned(decoded))
 }
 
 /// フィールド行を 1 つ復号する。
+///
+/// **値も名前と同じ場所で確かめる。** 名前だけをここで閉じて値を呼び出し側に
+/// 任せると、値を見ない読み手が 1 つできた時点で漏れる。実際に応答側
+/// ([`find_status`]) がそうで、`:status` 以外の値は誰も確かめないまま通っていた。
+/// [`FieldLine`] は公開 API なので、これで中継を書く利用者にも同じ穴が渡る。
 pub fn decode_field_line<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, CodecError> {
+    let line = read_field_line(reader)?;
+    if !accepts_field_value(line.value.as_ref()) {
+        return Err(CodecError::MalformedField);
+    }
+    Ok(line)
+}
+
+/// 表現の種類を見分けて 1 行読む。値の検査は [`decode_field_line`] が行う。
+fn read_field_line<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, CodecError> {
     let pattern = reader.peek_u8()?;
     if pattern & 0b1000_0000 != 0 {
         return decode_indexed_field(reader);
@@ -314,16 +349,32 @@ pub fn decode_field_line<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, C
 /// 照合しているかぎり取り違えない。
 const UNKNOWN_NAME: &[u8] = b"";
 
+/// RFC 9204 Appendix A の静的テーブルの件数。索引は 0〜98。
+const STATIC_TABLE_LEN: u64 = 99;
+
+/// 静的テーブルの範囲外の索引を弾く。
+///
+/// RFC 9204 §3.1: 不正な静的テーブル索引は `QPACK_DECOMPRESSION_FAILED` の
+/// 接続エラーとして扱わなければならない (MUST)。「知らない索引は誤りにしない」は
+/// 0〜98 のうち本実装の表が持たないものの話で、99 以上は仕様上存在しない。
+fn verify_static_index(index: u64) -> Result<(), CodecError> {
+    if index >= STATIC_TABLE_LEN {
+        return Err(CodecError::MalformedField);
+    }
+    Ok(())
+}
+
 /// 索引参照のフィールド行を読む。
 ///
 /// 知らない索引でも誤りにしない。表現は索引だけで完結しているので、名前が
-/// 引けなくても次の項目へ進める。
+/// 引けなくても次の項目へ進める。ただし表の範囲外 (99 以上) は誤り。
 fn decode_indexed_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, CodecError> {
     let (index, first_byte) = decode_prefixed_integer(reader, 6)?;
     if first_byte & 0b0100_0000 == 0 {
         // T=0 は動的テーブル参照。容量 0 を通知しているので来てはならない。
         return Err(CodecError::MalformedField);
     }
+    verify_static_index(index)?;
     let Some((name, value)) = find_static_entry(index) else {
         return Ok(FieldLine {
             name: Cow::Borrowed(UNKNOWN_NAME),
@@ -344,6 +395,7 @@ fn decode_named_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, Code
     if first_byte & 0b0001_0000 == 0 {
         return Err(CodecError::MalformedField);
     }
+    verify_static_index(index)?;
     let value = decode_string(reader)?;
     let name = find_static_entry(index).map_or(UNKNOWN_NAME, |(name, _)| name.as_bytes());
     Ok(FieldLine { name: Cow::Borrowed(name), value })
@@ -373,6 +425,37 @@ fn decode_literal_field<'a>(reader: &mut Reader<'a>) -> Result<FieldLine<'a>, Co
 pub fn accepts_field_name(name: &[u8]) -> bool {
     let body = name.strip_prefix(b":").unwrap_or(name);
     !body.is_empty() && body.iter().all(|byte| is_tchar(*byte))
+}
+
+/// フィールド値として通してよい中身かを確かめる。
+///
+/// 2 つ見る。
+///
+/// **制御文字を含まないこと。** RFC 9114 §4.1.2 は「フィールド名や値に不正な
+/// 文字を含む」ものを不正なメッセージに数える。改行や NUL を通すと、受け取った
+/// `:path` や `origin` をそのまま記録した応用でログ注入が成立する。値の**途中**の
+/// 水平タブは許す。
+///
+/// **前後に空白を持たないこと。** RFC 9110 §5.5 の ABNF は
+/// `field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ]` で、
+/// 前後が空白の値はそもそも field-value として成り立たない。同節は
+/// 「フィールド値は前後の空白を含まない。ある版の HTTP がそれを許す場合、
+/// 解析側は評価の前に取り除かなければならない」と述べる。
+///
+/// **ここでは取り除かずに弾く。** RFC 9114 §4.1.2 は空白を明示的に挙げて
+/// いないので、これは要求より厳しい。理由は、取り除く実装と取り除かない実装で
+/// 同じバイト列の意味が変わるため。`origin` を照合する側と中継する側で判断が
+/// 割れる余地を残さない。黙って書き換えて渡すより、受け取らないほうがよい。
+///
+/// 空の値は通す。RFC 9110 §5.5 は空の field-value を認めていて、静的テーブルの
+/// `:authority` や `origin` の値がそれ。UTF-8 かどうかは見ない。obs-text
+/// (0x80 以上) は field-vchar に含まれるので、文字列として要る呼び出し側が
+/// 別に確かめる。
+pub fn accepts_field_value(value: &[u8]) -> bool {
+    if matches!(value.first(), Some(b' ' | b'\t')) || matches!(value.last(), Some(b' ' | b'\t')) {
+        return false;
+    }
+    !value.iter().any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
 }
 
 /// RFC 9110 §5.6.2 の `tchar` かを判定する。大文字は除く。
@@ -425,27 +508,56 @@ impl<'a> Iterator for FieldIterator<'a> {
 }
 
 /// フィールドセクションから `:status` を取り出す。
+///
+/// **検証は要求側と揃える。** 応答だけ緩いと、厳密に解く中継とこちらで同じ
+/// バイト列の意味が変わる。要求側の判定は
+/// [`crate::infrastructure::http3::connect_requests`] にあり、違反はいずれも
+/// `H3_MESSAGE_ERROR` (RFC 9114 §4.1.2)。
+///
+/// - **`:status` は 1 つだけ** (§4.3.1)。最初だけ見て残りを読み飛ばすと、
+///   `:status: 200` の後ろに `:status: 403` を載せた応答で、こちらだけが
+///   セッションを確立したと考える。
+/// - **疑似ヘッダは通常フィールドより前** (§4.3.4)。
+/// - **応答で定義されている疑似ヘッダは `:status` だけ** (§4.3.3)。要求側で
+///   `:status` を弾いているのと対で、応答側でも要求用の疑似ヘッダを通さない。
+///
+/// 名前が引けない静的索引は空の名前になるので、通常フィールドとして数える。
+/// 要求側 (`parse_connect_request`) と同じ扱い。名前と値の中身は
+/// [`decode_field_line`] が通り道で確かめている。
 pub fn find_status(block: &[u8]) -> Result<u16, CodecError> {
+    let mut status = None;
+    let mut seen_regular = false;
     for line in FieldIterator::new(block)? {
         let line = line?;
-        if line.name.as_ref() != b":status" {
+        let name = line.name.as_ref();
+        if !name.starts_with(b":") {
+            seen_regular = true;
             continue;
         }
-        return read_status_value(line.value.as_ref());
+        if seen_regular || name != b":status" || status.is_some() {
+            return Err(CodecError::MalformedField);
+        }
+        status = Some(read_status_value(line.value.as_ref())?);
     }
-    Err(CodecError::MalformedField)
+    status.ok_or(CodecError::MalformedField)
 }
 
 /// `:status` の値を読む。
 ///
 /// RFC 9114 §4.1.2 は 3 桁の数字を要求する。`str::parse` に任せると符号や
 /// 空白の付いた値を通してしまい、厳密に解く中継と解釈が割れる。
+///
+/// 3 桁でも 100〜599 の外は不正 (RFC 9110 §15)。`000` や `999` を通さない。
 fn read_status_value(value: &[u8]) -> Result<u16, CodecError> {
     let digits: [u8; 3] = value.try_into().map_err(|_| CodecError::MalformedField)?;
     if !digits.iter().all(u8::is_ascii_digit) {
         return Err(CodecError::MalformedField);
     }
-    Ok(digits.iter().fold(0u16, |status, digit| status * 10 + u16::from(digit - b'0')))
+    let status = digits.iter().fold(0u16, |status, digit| status * 10 + u16::from(digit - b'0'));
+    if !(100..=599).contains(&status) {
+        return Err(CodecError::MalformedField);
+    }
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -569,11 +681,149 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_response_that_carries_two_statuses() {
+        // RFC 9114 §4.3.1。最初だけ見て残りを読み飛ばすと、`:status: 200` の
+        // 後ろに拒否を載せた応答で、こちらだけが確立したと考える。
+        let mut buffer = [0u8; 64];
+        let mut writer = Writer::new(&mut buffer);
+        encode_section_prefix(&mut writer).expect("room");
+        encode_indexed_field(static_indexes::STATUS_200, &mut writer).expect("room");
+        encode_named_field(static_indexes::STATUS_200, "403", &mut writer).expect("room");
+        let written = writer.to_position();
+
+        assert_eq!(find_status(&buffer[..written]), Err(CodecError::MalformedField));
+    }
+
+    /// 前置部 + 生のフィールド行を並べたセクションを組み立てる。
+    ///
+    /// **敵の入力を符号化器で作らない。** 符号化器が書けないものを相手は書ける。
+    /// 通してしまう形を符号化器で組むと、符号化器を厳しくした時点でその組み合わせを
+    /// 表現するテストが黙って消える。
+    fn build_raw_section(lines: &[(&str, &str)]) -> Vec<u8> {
+        let mut block = vec![0x00, 0x00];
+        for (name, value) in lines {
+            // `001` + N=0 + H=0 + 3 ビット前置整数 (名前長)。
+            push_prefixed_integer(&mut block, 0b0010_0000, 3, name.len());
+            block.extend_from_slice(name.as_bytes());
+            // H=0 + 7 ビット前置整数 (値長)。
+            push_prefixed_integer(&mut block, 0, 7, value.len());
+            block.extend_from_slice(value.as_bytes());
+        }
+        block
+    }
+
+    /// N ビット前置整数を書く (RFC 7541 §5.1)。
+    fn push_prefixed_integer(block: &mut Vec<u8>, flags: u8, prefix_bits: u32, value: usize) {
+        let ceiling = (1usize << prefix_bits) - 1;
+        if value < ceiling {
+            block.push(flags | value as u8);
+            return;
+        }
+        block.push(flags | ceiling as u8);
+        let mut remainder = value - ceiling;
+        while remainder >= 128 {
+            block.push((remainder % 128) as u8 | 0x80);
+            remainder /= 128;
+        }
+        block.push(remainder as u8);
+    }
+
+    #[test]
+    fn reads_a_status_out_of_a_hand_built_section() {
+        // 生の組み立てが正しいことを先に固定する。これが崩れていると、下の
+        // 「弾く」試験が理由の違うところで通ってしまう。
+        let block = build_raw_section(&[(":status", "200"), ("server", "example")]);
+        assert_eq!(find_status(&block).expect("has status"), 200);
+    }
+
+    #[test]
+    fn rejects_a_response_pseudo_header_after_a_regular_field() {
+        // RFC 9114 §4.3.4。要求側だけで見ていた並び順を応答側にも当てる。
+        let block = build_raw_section(&[("server", "example"), (":status", "200")]);
+        assert_eq!(find_status(&block), Err(CodecError::MalformedField));
+    }
+
+    #[test]
+    fn rejects_a_response_carrying_a_request_pseudo_header() {
+        // RFC 9114 §4.3.3。応答で定義されている疑似ヘッダは `:status` だけ。
+        for smuggled in [":method", ":path", ":authority", ":made-up"] {
+            let block = build_raw_section(&[(":status", "200"), (smuggled, "x")]);
+            assert_eq!(
+                find_status(&block),
+                Err(CodecError::MalformedField),
+                "{smuggled} must not ride along in a response"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_response_field_value_carrying_control_characters() {
+        // RFC 9114 §4.1.2。応答側は `:status` しか使わないので、値を見ていな
+        // かった。`FieldLine` は公開 API なので、中継を書く利用者にそのまま渡る。
+        for hostile in ["a\nb", "a\r\nb", "a\0b", "a\x7fb", " a", "a\t"] {
+            let block = build_raw_section(&[(":status", "200"), ("x-note", hostile)]);
+            assert_eq!(
+                find_status(&block),
+                Err(CodecError::MalformedField),
+                "{hostile:?} must not decode"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_accepting_the_whitespace_a_value_may_contain() {
+        // 値の途中の空白は field-content に含まれる (RFC 9110 §5.5)。弾きすぎない。
+        assert!(accepts_field_value(b"a\tb"));
+        assert!(accepts_field_value(b"a b"));
+        assert!(accepts_field_value(b""));
+        // obs-text は field-vchar。UTF-8 の判定は文字列が要る側でやる。
+        assert!(accepts_field_value(&[0xc3, 0xa9]));
+        assert!(!accepts_field_value(b" a"));
+        assert!(!accepts_field_value(b"a "));
+        assert!(!accepts_field_value(b" "));
+    }
+
+    #[test]
+    fn refuses_to_encode_a_value_it_would_refuse_to_decode() {
+        // 読む側で弾いている形を書く側で作れるままにしない。応用が渡す
+        // `:path` や `origin` は、相手から受けた値の転記でありうる。
+        let mut buffer = [0u8; 64];
+        for hostile in ["/echo\nInjected: yes", "/echo\0", " /echo", "/echo\t"] {
+            let mut writer = Writer::new(&mut buffer);
+            assert_eq!(
+                encode_named_field(static_indexes::PATH_ROOT, hostile, &mut writer),
+                Err(CodecError::MalformedField),
+                "{hostile:?} must not be written"
+            );
+            let mut writer = Writer::new(&mut buffer);
+            assert_eq!(
+                encode_literal_field("origin", hostile, &mut writer),
+                Err(CodecError::MalformedField),
+                "{hostile:?} must not be written"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_to_encode_a_field_name_it_would_refuse_to_decode() {
+        // 大文字は RFC 9114 §4.2.2。空白入りは RFC 9110 §5.6.2 の `tchar` 外。
+        let mut buffer = [0u8; 64];
+        for hostile in ["Origin", "ori gin", "origin:", ""] {
+            let mut writer = Writer::new(&mut buffer);
+            assert_eq!(
+                encode_literal_field(hostile, "value", &mut writer),
+                Err(CodecError::MalformedField),
+                "{hostile:?} must not be written"
+            );
+        }
+    }
+
+    #[test]
     fn reports_a_field_section_without_a_status() {
         let mut buffer = [0u8; 32];
         let mut writer = Writer::new(&mut buffer);
         encode_section_prefix(&mut writer).expect("room");
-        encode_literal_field("server", "rustport", &mut writer).expect("room");
+        encode_literal_field("server", "apus", &mut writer).expect("room");
         let written = writer.to_position();
 
         assert_eq!(find_status(&buffer[..written]), Err(CodecError::MalformedField));
@@ -708,6 +958,63 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_status_outside_the_range_http_defines() {
+        // RFC 9110 §15。3 桁の数字でも 100〜599 の外は状態コードではない。
+        assert_eq!(read_status_value(b"599"), Ok(599));
+        for invalid in [&b"000"[..], b"099", b"600", b"999"] {
+            assert_eq!(
+                read_status_value(invalid),
+                Err(CodecError::MalformedField),
+                "{:?} must not be a status",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_prefixed_integer_that_overflows() {
+        // 前置部 2 バイトの後、6 ビット前置が全 1 で継続バイトが尽きない。
+        let mut block = vec![0x00u8, 0x00, 0xff];
+        block.extend_from_slice(&[0xff; 10]);
+        let mut lines = FieldIterator::new(&block).expect("valid prefix");
+        assert_eq!(lines.next(), Some(Err(CodecError::VarIntOverflow)));
+    }
+
+    #[test]
+    fn accepts_the_last_static_index_and_rejects_the_one_past_it() {
+        // RFC 9204 §3.1。表は 0〜98 の 99 件で、99 以上は
+        // QPACK_DECOMPRESSION_FAILED の接続エラー。98 は名前を知らないだけなので通す。
+        // 索引参照: `1` + T=1 + 6 ビット前置整数 (63 + 35 = 98、63 + 36 = 99)。
+        let indexed = |continuation: u8| vec![0x00, 0x00, 0b1111_1111, continuation];
+        let valid = indexed(35);
+        let line = FieldIterator::new(&valid)
+            .expect("valid prefix")
+            .next()
+            .expect("one line")
+            .expect("index 98 is valid");
+        assert!(line.name.is_empty(), "index 98 is not in the table this crate carries");
+        assert_eq!(
+            FieldIterator::new(&indexed(36)).expect("valid prefix").next(),
+            Some(Err(CodecError::MalformedField))
+        );
+
+        // 名前参照: `01` + N=0 + T=1 + 4 ビット前置整数 (15 + 83 = 98)、値は "x"。
+        let named = |continuation: u8| vec![0x00, 0x00, 0b0101_1111, continuation, 0x01, b'x'];
+        let valid = named(83);
+        let line = FieldIterator::new(&valid)
+            .expect("valid prefix")
+            .next()
+            .expect("one line")
+            .expect("index 98 is valid");
+        assert!(line.name.is_empty());
+        assert_eq!(line.value.as_ref(), b"x");
+        assert_eq!(
+            FieldIterator::new(&named(84)).expect("valid prefix").next(),
+            Some(Err(CodecError::MalformedField))
+        );
+    }
+
+    #[test]
     fn names_every_pseudo_header_the_static_table_carries() {
         // 名前が引けない疑似ヘッダは通常フィールドとして数えられ、要求に
         // `:status` が載っていても定義済みかどうかの判定を素通りする。
@@ -739,13 +1046,10 @@ mod tests {
 
     #[test]
     fn rejects_a_literal_field_whose_name_is_not_tchar() {
-        let mut buffer = [0u8; 64];
-        let mut writer = Writer::new(&mut buffer);
-        encode_section_prefix(&mut writer).expect("room");
-        encode_literal_field("bad name", "value", &mut writer).expect("room");
-        let written = writer.to_position();
-
-        let mut lines = FieldIterator::new(&buffer[..written]).expect("valid prefix");
+        // 符号化器は同じ規則で名前を弾くので、組み立てには使えない。相手も
+        // 使わない。
+        let block = build_raw_section(&[("bad name", "value")]);
+        let mut lines = FieldIterator::new(&block).expect("valid prefix");
         assert_eq!(lines.next(), Some(Err(CodecError::MalformedField)));
     }
 

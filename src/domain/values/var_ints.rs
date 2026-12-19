@@ -42,23 +42,6 @@ impl VarInt {
             _ => 8,
         }
     }
-
-    /// 任意の `u64` を符号化した場合のバイト数を求める。範囲外なら [`None`]。
-    pub const fn measure_len_of(value: u64) -> Option<usize> {
-        match Self::try_from_u64(value) {
-            Ok(var_int) => Some(var_int.measure_encoded_len()),
-            Err(_) => None,
-        }
-    }
-
-    /// 加算する。結果が値域を超える場合は飽和させる。
-    pub const fn saturating_add(self, other: u64) -> Self {
-        let sum = self.0.saturating_add(other);
-        if sum > Self::MAX_VALUE {
-            return Self(Self::MAX_VALUE);
-        }
-        Self(sum)
-    }
 }
 
 impl From<u8> for VarInt {
@@ -120,11 +103,5 @@ mod tests {
     fn rejects_values_above_62_bits() {
         assert_eq!(VarInt::try_from_u64(1 << 62), Err(CodecError::VarIntOverflow));
         assert_eq!(VarInt::try_from_u64(u64::MAX), Err(CodecError::VarIntOverflow));
-    }
-
-    #[test]
-    fn saturates_instead_of_overflowing() {
-        let near_max = VarInt::try_from_u64(VarInt::MAX_VALUE - 1).expect("in range");
-        assert_eq!(near_max.saturating_add(100).to_u64(), VarInt::MAX_VALUE);
     }
 }

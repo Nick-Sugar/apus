@@ -1,15 +1,20 @@
 [package]
-name = "rustport"
+name = "apus"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.87"
 description = "WebTransport (HTTP/3 over QUIC) client and server built on quinn and rustls"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Nick-Sugar/rustport"
-documentation = "https://docs.rs/rustport"
+repository = "https://github.com/Nick-Sugar/apus"
+documentation = "https://docs.rs/apus"
 readme = "README.md"
 keywords = ["webtransport", "quic", "http3", "networking"]
 categories = ["network-programming"]
+# **見本と CI の設定は詰めない。** `cargo package` は追跡しているファイルを既定で
+# 全部入れるので、外さないと `sample/nextjs/package-lock.json` (数百 KB) や
+# `node_modules` を生む一式まで一緒に上がる。使う側が取るのはクレートであって
+# リポジトリではない。`ci.yml` の `cargo package` が中身を見ている。
+exclude = ["/sample", "/.github", "/.claude"]
 
 [dependencies]
 # QUIC トランスポート。TLS は rustls、ランタイムは tokio。
@@ -30,13 +35,8 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-# 結合テストとサンプルのサーバに使う自己署名証明書を作る。
+# 結合テストに使う自己署名証明書を作る。見本のサーバは `sample/server/` の別 crate。
 rcgen = "0.14"
-# rcgen の有効期間は `time` の型。ブラウザは 14 日を超える証明書を
-# `serverCertificateHashes` で受け付けないので、examples から縮める。
-time = { version = "0.3", default-features = false, features = ["std"] }
-# 証明書の SHA-256。ブラウザへ渡す指紋。quinn と rustls が既に使っている。
-ring = "0.17"
 
 [profile.release]
 opt-level = "z"

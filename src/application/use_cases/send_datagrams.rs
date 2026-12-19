@@ -13,8 +13,7 @@
 //! draft-ietf-webtrans-http3-16 §4.5 では、WebTransport はコンテキスト ID を使わず、
 //! クォータストリーム ID の直後からアプリケーションデータが始まる。
 
-use crate::domain::entities::sessions::Session;
-use crate::domain::errors::{Error, Result};
+use crate::domain::errors::Result;
 use crate::domain::values::session_ids::SessionId;
 use crate::domain::values::var_ints::VarInt;
 use crate::infrastructure::codecs::buffers::Writer;
@@ -39,21 +38,6 @@ pub fn write_datagram_payload(
     Ok(writer.to_position())
 }
 
-/// セッションの状態を確かめてからデータグラムを組み立てる。
-///
-/// セッションが確立していない、または相手が DATAGRAM 拡張に対応していない場合は
-/// [`Error::Closed`] を返す。
-pub fn send_datagram(
-    session: &Session,
-    application_data: &[u8],
-    destination: &mut [u8],
-) -> Result<usize> {
-    if !session.accepts_datagrams() {
-        return Err(Error::Closed);
-    }
-    write_datagram_payload(session.to_id(), application_data, destination)
-}
-
 /// 1 つの QUIC データグラムに載せられるアプリケーションデータの最大長を求める。
 ///
 /// `max_datagram_frame_size` は相手が通知した DATAGRAM フレームの上限
@@ -75,18 +59,11 @@ mod tests {
     use super::*;
     use crate::infrastructure::codecs::buffers::Reader;
 
-    fn establish_session(quarter: u64, accepts_datagrams: bool) -> Session {
-        let session_id = SessionId::try_from_quarter_id(quarter).expect("client bidi");
-        let mut session = Session::begin(session_id);
-        session.record_connect_response(200, accepts_datagrams).expect("2xx");
-        session
-    }
-
     #[test]
     fn prefixes_the_payload_with_the_quarter_stream_id() {
-        let session = establish_session(1, true);
+        let session_id = SessionId::try_from_quarter_id(1).expect("client bidi");
         let mut buffer = [0u8; 32];
-        let written = send_datagram(&session, b"hello", &mut buffer).expect("room");
+        let written = write_datagram_payload(session_id, b"hello", &mut buffer).expect("room");
 
         let mut reader = Reader::new(&buffer[..written]);
         assert_eq!(reader.read_var_int().expect("valid").to_u64(), 1);
@@ -95,25 +72,10 @@ mod tests {
 
     #[test]
     fn carries_an_empty_payload() {
-        let session = establish_session(2, true);
+        let session_id = SessionId::try_from_quarter_id(2).expect("client bidi");
         let mut buffer = [0u8; 8];
-        let written = send_datagram(&session, b"", &mut buffer).expect("room");
+        let written = write_datagram_payload(session_id, b"", &mut buffer).expect("room");
         assert_eq!(written, 1);
-    }
-
-    #[test]
-    fn refuses_to_send_before_the_session_is_established() {
-        let session_id = SessionId::try_from_quarter_id(1).expect("client bidi");
-        let session = Session::begin(session_id);
-        let mut buffer = [0u8; 32];
-        assert!(matches!(send_datagram(&session, b"hello", &mut buffer), Err(Error::Closed)));
-    }
-
-    #[test]
-    fn refuses_to_send_when_the_peer_declined_datagrams() {
-        let session = establish_session(1, false);
-        let mut buffer = [0u8; 32];
-        assert!(matches!(send_datagram(&session, b"hello", &mut buffer), Err(Error::Closed)));
     }
 
     #[test]

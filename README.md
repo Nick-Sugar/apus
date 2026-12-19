@@ -1,4 +1,4 @@
-# rustport
+# apus
 
 WebTransport (HTTP/3 over QUIC) のクライアントとサーバ。QUIC は
 [quinn](https://github.com/quinn-rs/quinn)、TLS と証明書検証は
@@ -6,7 +6,7 @@ WebTransport (HTTP/3 over QUIC) のクライアントとサーバ。QUIC は
 
 ```toml
 [dependencies]
-rustport = "0.2"
+apus = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -42,10 +42,10 @@ quinn は HTTP/3 を持たない。QUIC トランスポートまでで止まる�
 ### クライアント
 
 ```rust
-use rustport::{SessionConfig, WebTransportClient};
+use apus::{SessionConfig, WebTransportClient};
 
 #[tokio::main]
-async fn main() -> rustport::Result<()> {
+async fn main() -> apus::Result<()> {
     let client = WebTransportClient::open()?;
     let address = "203.0.113.10:4433".parse().expect("valid address");
 
@@ -71,10 +71,10 @@ async fn main() -> rustport::Result<()> {
 ### サーバ
 
 ```rust
-use rustport::WebTransportServer;
+use apus::WebTransportServer;
 
 #[tokio::main]
-async fn main() -> rustport::Result<()> {
+async fn main() -> apus::Result<()> {
     let address = "0.0.0.0:4433".parse().expect("valid address");
     let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
 
@@ -147,6 +147,44 @@ let telemetry = connection.open_session("/telemetry", None).await?;
 
 受信は接続側でまとめて引き受け、宛先セッションへ配る。各セッションが直接 quinn を
 読むと、他のセッション宛を取りこぼすため。
+
+**載せられるのは、相手がセッション単位のフロー制御を宣言したときだけ。**
+draft-ietf-webtrans-http3-16 §5.1 は、フロー制御が無効なら 2 本目を開くことも
+受けることも禁じる。本クレートは常に `SETTINGS_WT_INITIAL_*` を出して宣言するので、
+自前のクライアントとサーバの間では載せられる。宣言しない相手 (実測した Chromium
+141・156 がそう) とは 1 本まで — クライアントは 2 本目を送らずに
+`Error::WouldExceedSessionLimit` で失敗し、サーバは 2 本目の CONNECT を
+`H3_REQUEST_REJECTED` でリセットする。
+
+フロー制御が有効なら、セッションごとに本数とデータ量の上限が掛かる
+(`WT_MAX_STREAMS` / `WT_MAX_DATA`)。`open_bi` / `open_uni` / `write_all` は枠が
+空くまで待ち (背圧なので期限は置かない)、読んだぶんだけ相手の枠を広げる。
+上限を破った相手のセッションは `WT_FLOW_CONTROL_ERROR` で閉じる。
+
+### アプリケーションプロトコルの交渉
+
+draft-ietf-webtrans-http3-16 §3.3 の `WT-Available-Protocols` / `WT-Protocol`。
+クライアントが優先順に提示し、サーバが 1 つ選ぶ。
+
+```rust
+// クライアント
+let config = SessionConfig::new("example.com:4433", "/chat").with_protocols(&["chat/2", "chat/1"]);
+let session = client.connect(address, &config).await?;
+assert!(session.peek_protocol().is_some());
+
+// サーバ
+let offered = &incoming.peek_request().available_protocols;
+if offered.iter().any(|protocol| protocol == "chat/2") {
+    let session = incoming.accept_with_protocol("chat/2").await?;
+}
+```
+
+- 提示したのに選ばれなかった (欠落・読めない・一覧の外) クライアントは、CONNECT
+  ストリームを `WT_ALPN_ERROR` (0x0817b3dd) でリセットして `Http3ErrorCode::AlpnError`
+  を返す。提示したことを「交渉を必要とする」と見なしている。
+- サーバは一覧に無い値を選べない。`accept_with_protocol` は何も書かずに失敗する。
+- 提示が String 以外を含むなど Structured Field として読めなければ、仕様どおり
+  フィールドごと無視し、`available_protocols` は空になる。
 
 ### セッションは共有できる
 
@@ -221,7 +259,7 @@ draft §4.7 は、GOAWAY でも `WT_DRAIN_SESSION` でも、その後に既に�
 しても同じだったので、**識別子の値が原因ではない**。
 
 したがって、1 本だけ畳むつもりで GOAWAY を使うと相手次第で結果が変わる。
-1 本なら `send_drain` を使うこと。`sample/` のサーバは毎回予告を送っていて、
+1 本なら `send_drain` を使うこと。`sample/server/src/main.rs` は毎回予告を送っていて、
 その状態で 7 経路すべてが通る。
 
 ### 型の層
@@ -245,7 +283,7 @@ draft §4.7 は、GOAWAY でも `WT_DRAIN_SESSION` でも、その後に既に�
 let mut roots = rustls::RootCertStore::empty();
 roots.add(my_certificate)?;
 
-let tls = rustport::infrastructure::transports::build_tls_config(roots)?;
+let tls = apus::infrastructure::transports::build_tls_config(roots)?;
 let client = WebTransportClient::with_tls(tls)?;
 ```
 
@@ -305,10 +343,14 @@ src/
 QPACK のハフマン符号にも対応済み。ブラウザが送る形 (値も名前もハフマン、GREASE
 混じり) の拡張 CONNECT をサーバが読めることを結合テストで確認している。
 
-複数セッションの多重化、GOAWAY の送受信、解釈しないストリームの破棄にも対応済み。
+複数セッションの多重化とセッション単位のフロー制御 (draft-16 §5)、GOAWAY の送受信、
+解釈しないストリームの破棄、アプリケーションプロトコルの交渉にも対応済み。
 
-**実際の Chrome から繋がる。** [sample/](sample/) の Next.js ページで、データグラム・
-双方向ストリーム・単方向ストリームの 3 経路すべてを確認している。
+**実際の Chrome から繋がる。** [sample/nextjs/](sample/nextjs/) の Next.js ページで、
+データグラム・双方向ストリーム・単方向ストリームの 3 経路すべてを確認している。
+
+**ブラウザ以外からも繋がる。** [sample/csharp/](sample/csharp/) の .NET クライアント
+から、同じサーバへ同じ経路を通している (データグラムを除く)。
 
 ### 意図的に実装していないもの
 
@@ -353,10 +395,12 @@ WebTransport over HTTP/3 はまだ Internet-Draft なので、参照した版を
 |----------------|------|---------------|
 | `ENABLE_WEBTRANSPORT` 0x2b603742 | draft-02 §3.1 | 別名の `SETTINGS_WT_ENABLED` 0x2c7cf000 (§9.2) |
 | `WEBTRANSPORT_MAX_SESSIONS` 0xc671706a | -07〜-13 頃 | **無い。** §5.2 は 429 と `H3_REQUEST_REJECTED` で絞る |
+| `WT_INITIAL_MAX_STREAMS_UNI` / `_BIDI` / `WT_INITIAL_MAX_DATA` 0x2b64 / 0x2b65 / 0x2b61 | draft-16 §5.5 | 同じ。ブラウザは出さないので、ブラウザ相手ではフロー制御は無効 |
 
 実測した Chromium 141 が送るのは `ENABLE_WEBTRANSPORT` だけ。`SETTINGS_WT_ENABLED`
-も `WEBTRANSPORT_MAX_SESSIONS` も送ってこない。なお本クレートのサーバは上限超過に
-429 を返すので、draft-16 §5.2 が求めるところは既に満たしている。
+も `WEBTRANSPORT_MAX_SESSIONS` も送ってこない。なお本クレートのサーバは上限超過を
+フロー制御が有効なら 429、無効なら `H3_REQUEST_REJECTED` で断るので、draft-16 §5.1・
+§5.2 が求めるところは満たしている。
 
 終了まわり (終了カプセル、終了予告、GOAWAY との関係) は draft-16 §6 / §4.7 と
 一致している。カプセルの名前は -16 で `WT_CLOSE_SESSION` / `WT_DRAIN_SESSION` に
@@ -370,13 +414,27 @@ cargo audit
 回す。依存を更新していなくても勧告のほうが後から出るので、push のときだけでは
 動きの止まった時期に気づけない。
 
+**見るのは本クレートの依存グラフだけ。** CI/CD は本クレートの試験・ビルド・公開に
+絞ってあり、[sample/nextjs/](sample/nextjs/) の npm 依存は見ていない。**そちらは
+手で回すこと。**
+
+```bash
+npm --prefix sample/nextjs audit
+```
+
+`Cargo.lock` と違って `package-lock.json` は追跡してあるので、解決結果が固定
+されている。勧告が出ても版を上げる誰かがいないと直らず、`next` は実際に認証迂回の
+CVE を出したことがある系統。[.github/dependabot.yml](.github/dependabot.yml) にも
+npm は入れていない — **検出する側から外した以上、更新だけ置かない。** 戻すなら
+両方に足す。
+
 ### 抱えている勧告
 
 **RUSTSEC-2026-0009** (`time` 0.3.45、スタック枯渇による DoS、修正は 0.3.47)。
 
 **公開されるクレートには入らない。** `cargo tree -e no-dev -i time` は空で、経路は
 dev-dependency だけ — 結合テストとサンプルの自己署名証明書を作る rcgen と、
-[examples/browser_echo.rs](examples/browser_echo.rs) が証明書の有効期間を切るのに
+[sample/server/src/main.rs](sample/server/src/main.rs) が証明書の有効期間を切るのに
 使う直接の dev 依存。どちらも相手由来の入力を `time` に渡さない。
 
 解決版が rustc 1.88 を要求するのに対し、このクレートの `rust-version` は 1.87 なので
@@ -425,23 +483,41 @@ dev-dependency だけ — 結合テストとサンプルの自己署名証明書
 - 通知した上限を無視してセッションを開く (サーバが 429 で断ること)
 - GOAWAY の後に要求を出す (`H3_REQUEST_REJECTED` で流されること)
 
-### 本物のブラウザで確かめる
+### 別の実装で確かめる
 
 手書きの相当品は、こちらの思い込みをそのまま写してしまう。[sample/](sample/) に
-Next.js のページがあり、実際の Chrome から繋いで 3 経路すべての折り返しを確認できる。
+言語ごとの見本があり、どれも同じサーバに繋ぐ。
 
 ```bash
-cargo run --example browser_echo
+cargo run --manifest-path sample/server/Cargo.toml
 ```
 
+**ブラウザ。** [sample/nextjs/](sample/nextjs/) の Next.js ページ。相手は Chromium で、
+QUIC から WebTransport まで全部が独立実装。
+
 ```bash
-npm --prefix sample run dev
+npm --prefix sample/nextjs run dev
 ```
 
 データグラム・双方向・単方向の往復、1 MiB の往復、サーバ発ストリーム、拒否される
 経路、切断まで押せる。これを通すまでに不具合が 5 つ出た。いずれも自前同士では
 表に出ない。内訳と、ブラウザからは確かめられないことは
-[sample/README.md](sample/README.md) にある。
+[sample/nextjs/README.md](sample/nextjs/README.md) にある。
+
+**ブラウザ以外。** [sample/csharp/](sample/csharp/) の .NET クライアント。QUIC と TLS
+だけ msquic を借り、HTTP/3 から上は見本の中で組む。
+
+```bash
+dotnet run --project sample/csharp
+```
+
+ブラウザが出せない形の要求を出せる代わりに、**データグラムの経路は試せない** —
+.NET の `System.Net.Quic` に QUIC データグラムの API が無い。承知の上で
+`H3_DATAGRAM: 1` を出しているので、厳密にはあのクライアントは仕様を満たしていない
+(RFC 9297 §2.1.1)。理由は [sample/csharp/README.md](sample/csharp/README.md) にある。
+
+**トランスポートの相互運用はここでしか見ていない。** 結合テストは quinn 対 quinn、
+ブラウザは Chromium、C# は msquic。3 つ目の QUIC 実装が入るのは C# だけ。
 
 ### ハフマン符号表の検証
 
@@ -480,10 +556,12 @@ cargo doc --no-deps --open
 しない」の意味で、ソケットを開く例に付けている。コンパイルは通るので、API を
 変えれば例も一緒に落ちる。
 
-`master` への push で [.github/workflows/docs.yml](.github/workflows/docs.yml) が
-生成して GitHub Pages へ公開する。使う前にリポジトリの Settings → Pages → Source を
-"GitHub Actions" にすること。既定の "Deploy from a branch" のままだと、成果物は
-公開されず、失敗もしない。
+**公開するドキュメントは [docs.rs](https://docs.rs/apus) が作る。** crates.io へ
+出せば自動で組まれるので、こちらから GitHub Pages へ出す workflow は置いていない。
+
+代わりに、`[lints.rustdoc]` が実際に効くのは
+[.github/workflows/ci.yml](.github/workflows/ci.yml) の `cargo doc` だけになった。
+**docs.rs で落ちてもその版は取り消せない**ので、PR の時点で落とす。
 
 ---
 

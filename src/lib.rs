@@ -1,4 +1,4 @@
-//! # rustport
+//! # apus
 //!
 //! WebTransport (HTTP/3 over QUIC) のクライアントとサーバ。QUIC は [`quinn`]、TLS と
 //! 証明書検証は [`rustls`] に委ね、本クレートはその上の層を担う。
@@ -46,9 +46,9 @@
 //! ## クライアント
 //!
 //! ```no_run
-//! use rustport::{SessionConfig, WebTransportClient};
+//! use apus::{SessionConfig, WebTransportClient};
 //!
-//! # async fn run() -> rustport::Result<()> {
+//! # async fn run() -> apus::Result<()> {
 //! let client = WebTransportClient::open()?;
 //! let address = "127.0.0.1:4433".parse().expect("valid address");
 //! let session = client
@@ -65,13 +65,13 @@
 //! ## サーバ
 //!
 //! ```no_run
-//! use rustport::WebTransportServer;
+//! use apus::WebTransportServer;
 //! # use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 //!
 //! # async fn run(
 //! #     certificate_chain: Vec<CertificateDer<'static>>,
 //! #     private_key: PrivateKeyDer<'static>,
-//! # ) -> rustport::Result<()> {
+//! # ) -> apus::Result<()> {
 //! let address = "0.0.0.0:4433".parse().expect("valid address");
 //! let server = WebTransportServer::bind(address, certificate_chain, private_key)?;
 //!
@@ -110,9 +110,9 @@
 //! ウィンドウも共有できるので、セッションごとに接続を張り直すより有利。
 //!
 //! ```no_run
-//! use rustport::{SessionConfig, WebTransportClient};
+//! use apus::{SessionConfig, WebTransportClient};
 //!
-//! # async fn run() -> rustport::Result<()> {
+//! # async fn run() -> apus::Result<()> {
 //! # let client = WebTransportClient::open()?;
 //! # let address = "127.0.0.1:4433".parse().expect("valid address");
 //! # let config = SessionConfig::new("example.com", "/");
@@ -128,7 +128,7 @@
 
 // 診断の設定は `Cargo.toml` の `[lints]` にまとめてある。ここに置くのは
 // クレート単位でしか指定できないものだけ。
-#![doc(html_root_url = "https://docs.rs/rustport/0.2.0")]
+#![doc(html_root_url = "https://docs.rs/apus/0.2.0")]
 
 pub mod application;
 pub mod domain;

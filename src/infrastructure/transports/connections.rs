@@ -27,6 +27,36 @@ pub const DEFAULT_MAX_UNI_STREAMS: u32 = 64;
 /// 相手が同時に開ける双方向ストリームの既定数。
 pub const DEFAULT_MAX_BIDI_STREAMS: u32 = 64;
 
+/// 1 本のストリームで、相手が確認応答なしに送れる最大バイト数。
+///
+/// quinn の既定と同じ値 (12.5 MB/s × 100 ms の帯域遅延積)。**同じでも明示する。**
+/// 1 接続あたりの最悪確保量はこの値とストリーム本数の積で決まるので、上流の既定が
+/// 動くと見積もりが黙って変わる。
+pub const DEFAULT_STREAM_RECEIVE_WINDOW: u32 = 1_250_000;
+
+/// 1 接続の全ストリーム合計で、相手が確認応答なしに送れる最大バイト数。
+///
+/// **quinn の既定 (`VarInt::MAX`) をそのまま使わない。** 既定のままだと接続全体の
+/// 上限が実質無く、最悪確保量は「ストリーム本数 × 1 本あたりの窓」だけで決まる。
+/// quinn 自身が `max_concurrent_bidi_streams` の説明でそう述べている。本クレートの
+/// 本数 (単方向 64・双方向 64) では 128 × 1.25 MB = 160 MB になり、**無認証で**、
+/// HTTP/3 の初期化を済ませただけの相手 1 本ごとにそれを握らせられる。応用が
+/// 読まないかぎり解放されず、生存確認を入れているのでアイドルタイムアウトでも
+/// 解けない。
+///
+/// 1 本あたりの 8 倍 (10 MB) に置く。quinn が送信側 (`send_window`) に既定で
+/// 置いている比と同じで、1 本のストリームは窓を満杯まで使えるまま、接続あたりの
+/// 最悪値が 16 分の 1 になる。
+///
+/// **代償はある。** 接続全体の窓を有限にすると、応用が読まないストリームで窓を
+/// 埋めた相手は制御ストリームにも書けなくなる。それは背圧そのもので、読まない
+/// 側に理がある。無限にしておくほうの代償 (1 接続 160 MB) のほうが大きい。
+pub const DEFAULT_RECEIVE_WINDOW: u32 = 8 * DEFAULT_STREAM_RECEIVE_WINDOW;
+
+// 1 本ぶんが接続全体の窓に収まらないと、1 本のストリームが窓を使い切れず、
+// 単独の転送で頭打ちになる。
+const _: () = assert!(DEFAULT_RECEIVE_WINDOW >= DEFAULT_STREAM_RECEIVE_WINDOW);
+
 /// 無通信で接続を切るまでの時間。
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -43,9 +73,20 @@ pub fn load_default_roots() -> rustls::RootCertStore {
     rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }
 }
 
+/// 暗号プロバイダ。quinn と揃えて ring に固定する (CLAUDE.md の制約 3)。
+///
+/// rustls 0.23.49 以降は「耐量子の鍵交換が無い」として ring の既定を非推奨に
+/// している。代わりの aws-lc-rs へ移ると quinn と機能フラグが食い違うので、
+/// 移るときは quinn の機能 (`rustls-aws-lc-rs`) と揃えて一度に切り替えること。
+/// `Cargo.lock` を追跡していないので CI は最新を解決し、ここで警告が出る。
+#[allow(deprecated)]
+fn build_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// WebTransport 用の rustls 設定を組み立てる。
 pub fn build_tls_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(build_crypto_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
@@ -56,10 +97,16 @@ pub fn build_tls_config(roots: rustls::RootCertStore) -> Result<rustls::ClientCo
 
 /// WebTransport 向けの既定のトランスポート設定を組み立てる。
 ///
-/// quinn の既定から 2 点変える。
+/// quinn の既定から 4 点変える。**受信側の確保量を決める 3 つの数字は、1 つでも
+/// 既定に任せると意味を持たない。** 本数だけ絞っても 1 本あたりの窓が大きければ
+/// 積は変わらず、積を絞っても接続全体の窓が無ければ上限が効かない。
 ///
-/// - **相手がストリームを開けるようにする。** 既定は 0 本で、相手から
-///   WebTransport ストリームを開けない。
+/// - **相手が同時に開けるストリーム数を絞る。** 既定は単方向・双方向とも 100 本。
+///   1 本ごとに受信窓を抱えるので、本数はそのまま最悪確保量に効く。
+/// - **接続全体の受信窓を有限にする。** 既定は `VarInt::MAX` で、実質上限が無い。
+///   理由は [`DEFAULT_RECEIVE_WINDOW`]。
+/// - **1 本あたりの受信窓を明示する。** 値は既定と同じ。上流が動いたときに上の
+///   見積もりが黙って変わらないようにする ([`DEFAULT_STREAM_RECEIVE_WINDOW`])。
 /// - **生存確認を有効にする。** quinn の既定はアイドルタイムアウト 30 秒・
 ///   生存確認なし。WebTransport のセッションは無通信のまま長く張るのが普通なので、
 ///   そのままだと 30 秒で切れる。
@@ -67,6 +114,8 @@ pub fn build_transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_uni_streams(DEFAULT_MAX_UNI_STREAMS.into());
     transport.max_concurrent_bidi_streams(DEFAULT_MAX_BIDI_STREAMS.into());
+    transport.stream_receive_window(DEFAULT_STREAM_RECEIVE_WINDOW.into());
+    transport.receive_window(DEFAULT_RECEIVE_WINDOW.into());
     transport.max_idle_timeout(Some(
         DEFAULT_IDLE_TIMEOUT.try_into().expect("30 seconds is in range"),
     ));
@@ -98,7 +147,7 @@ pub fn build_server_tls_config(
     certificate_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(build_crypto_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -277,6 +326,68 @@ mod tests {
     fn converts_a_tls_config_into_a_quinn_config() {
         let tls = build_tls_config(load_default_roots()).expect("ring provider is available");
         assert!(build_client_config(tls).is_ok());
+    }
+
+    /// `TransportConfig` の `Debug` 出力から数値のフィールドを 1 つ取り出す。
+    ///
+    /// quinn は設定値を読み出す口を持たない (フィールドは `pub(crate)`)。設定が
+    /// 実際に載ったことを確かめる手段がこれしかないので、`Debug` を通す。名前が
+    /// 変わればテストは落ちるが、それは**依存している設定そのものが動いた**という
+    /// 知らせなので、落ちてよい。
+    ///
+    /// **区切りごと探す。** 名前だけで探すと `receive_window` が
+    /// `stream_receive_window` の一部に当たり、別のフィールドの値を読む。
+    fn read_configured_field(transport: &quinn::TransportConfig, name: &str) -> u64 {
+        let rendered = format!("{transport:?}");
+        // `debug_struct` は `Name { first: 1, second: 2 }` の形で書く。
+        let start = [format!(", {name}: "), format!("{{ {name}: ")]
+            .iter()
+            .find_map(|anchor| rendered.find(anchor.as_str()).map(|at| at + anchor.len()))
+            .unwrap_or_else(|| panic!("{name} must appear in {rendered}"));
+        rendered[start..]
+            .split(|character: char| !character.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or_else(|| panic!("{name} must render as a number in {rendered}"))
+    }
+
+    #[test]
+    fn bounds_what_one_connection_can_make_us_hold() {
+        // **受信側の確保量は 3 つの数字の積で決まる。** 1 つでも既定に任せると
+        // 上限が意味を失う。quinn の既定は接続全体の窓が `VarInt::MAX` で、
+        // 本数 × 1 本あたりの窓 (128 × 1.25 MB = 160 MB) がそのまま最悪値になる。
+        // それを無認証の相手 1 本ごとに握らせられる。
+        let transport = build_transport_config();
+        assert_eq!(
+            read_configured_field(&transport, "stream_receive_window"),
+            u64::from(DEFAULT_STREAM_RECEIVE_WINDOW)
+        );
+        assert_eq!(
+            read_configured_field(&transport, "receive_window"),
+            u64::from(DEFAULT_RECEIVE_WINDOW)
+        );
+        assert_eq!(
+            read_configured_field(&transport, "max_concurrent_uni_streams"),
+            u64::from(DEFAULT_MAX_UNI_STREAMS)
+        );
+        assert_eq!(
+            read_configured_field(&transport, "max_concurrent_bidi_streams"),
+            u64::from(DEFAULT_MAX_BIDI_STREAMS)
+        );
+    }
+
+    #[test]
+    fn keeps_the_connection_window_below_the_stream_count_it_would_otherwise_allow() {
+        // 接続全体の窓が本数 × 1 本あたりの窓を上回っていると、置いた意味がない。
+        // 上回った瞬間に最悪値はまた 160 MB へ戻る。
+        let streams = u64::from(DEFAULT_MAX_UNI_STREAMS) + u64::from(DEFAULT_MAX_BIDI_STREAMS);
+        let unbounded = streams * u64::from(DEFAULT_STREAM_RECEIVE_WINDOW);
+        assert!(
+            u64::from(DEFAULT_RECEIVE_WINDOW) < unbounded,
+            "the connection window must actually bind: {DEFAULT_RECEIVE_WINDOW} vs {unbounded}"
+        );
+        // 逆に 1 本ぶんを下回ると単独の転送が窓を使い切れない。そちらは定数どうしの
+        // 比較なので、上の `const _: () = assert!(..)` が組み立ての時点で止める。
     }
 
     // quinn はソケットを tokio ランタイムに登録するため、エンドポイントを開く

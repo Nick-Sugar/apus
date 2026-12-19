@@ -223,7 +223,14 @@ impl Session {
     }
 
     /// CONNECT ストリームが異常終了したことを記録する。
+    ///
+    /// 既に終端していれば何もしない。[`Session::record_close_received`] と同じ扱いで、
+    /// 一度決まった終わり方を後から書き換えない。畳んだ後の書き込みは必ず失敗するので、
+    /// 守らないと `Closed` が `Failed` に化ける。
     pub fn record_aborted(&mut self) {
+        if self.state.is_terminal() {
+            return;
+        }
         self.state = SessionState::Failed;
         self.streams.clear();
     }
@@ -307,6 +314,30 @@ mod tests {
         assert_eq!(session.count_streams(), 0);
         assert_eq!(session.to_state(), SessionState::Closed);
         assert_eq!(session.to_close_info().expect("closed").code, 7);
+    }
+
+    #[test]
+    fn keeps_the_way_a_session_already_ended() {
+        // 畳んだ後に書き込むと必ず失敗するので、失敗した書き込みで終わり方を
+        // 上書きしないこと。`Closed` が `Failed` に化けると、正常に閉じたのか
+        // 途中で切れたのかが呼び出し側から区別できなくなる。
+        let mut session = begin_session();
+        session.record_connect_response(200, false).expect("2xx");
+        session.record_close_received(CloseInfo::new(7, "bye"));
+        assert_eq!(session.to_state(), SessionState::Closed);
+
+        session.record_aborted();
+        assert_eq!(session.to_state(), SessionState::Closed);
+        assert_eq!(session.to_close_info().expect("closed").code, 7);
+    }
+
+    #[test]
+    fn records_an_abort_that_interrupts_a_live_session() {
+        // 終端していないうちは記録する。上の試験が理由の違うところで通らないこと。
+        let mut session = begin_session();
+        session.record_connect_response(200, false).expect("2xx");
+        session.record_aborted();
+        assert_eq!(session.to_state(), SessionState::Failed);
     }
 
     #[test]

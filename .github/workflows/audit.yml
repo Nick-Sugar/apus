@@ -2,6 +2,10 @@
 #
 # 週次で回すのが要点。依存を更新していなくても、勧告のほうが後から出る。
 # push のときだけだと、動きの止まった時期にちょうど気づけない。
+#
+# **見るのは本クレートの依存グラフだけ。** `sample/nextjs/` の npm 依存は
+# 見ていない (`next` は認証迂回の CVE を出したことがある系統なので、見ないと
+# 決めた以上は手で `npm audit` を回すこと)。理由は `README.md` にある。
 name: audit
 
 on:
@@ -16,13 +20,16 @@ on:
 permissions:
   contents: read
 
+# action は commit で固定する。理由は `ci.yml` の同じ位置に書いてある。
 jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       # Cargo.lock は追跡していない (ライブラリなので固定しない)。
       # 監査には解決結果が要るので、その場で作る。

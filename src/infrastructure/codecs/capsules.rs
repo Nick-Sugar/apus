@@ -6,7 +6,7 @@
 use crate::domain::errors::CodecError;
 use crate::infrastructure::codecs::buffers::{Reader, Writer};
 
-/// カプセル型 (RFC 9297 と draft-ietf-webtrans-http3-16 §6)。
+/// カプセル型 (RFC 9297 と draft-ietf-webtrans-http3-16 §5.6、§6、§9.6)。
 pub mod capsule_types {
     /// HTTP Datagram をストリーム上で運ぶ (RFC 9297 §3.5)。
     pub const DATAGRAM: u64 = 0x00;
@@ -19,7 +19,41 @@ pub mod capsule_types {
     ///
     /// draft-ietf-webtrans-http3-16 §6 での名前は `WT_DRAIN_SESSION`。値は同じ。
     pub const DRAIN_WEBTRANSPORT_SESSION: u64 = 0x78ae;
+    /// セッション全体のデータ量の上限 (draft-ietf-webtrans-http3-16 §5.6.4)。
+    pub const WT_MAX_DATA: u64 = 0x190b_4d3d;
+    /// 双方向ストリーム数の上限 (同 §5.6.2)。
+    pub const WT_MAX_STREAMS_BIDI: u64 = 0x190b_4d3f;
+    /// 単方向ストリーム数の上限 (同 §5.6.2)。
+    pub const WT_MAX_STREAMS_UNI: u64 = 0x190b_4d40;
+    /// データ量の上限で送れなかった (同 §5.6.5)。
+    pub const WT_DATA_BLOCKED: u64 = 0x190b_4d41;
+    /// 双方向ストリーム数の上限で開けなかった (同 §5.6.3)。
+    pub const WT_STREAMS_BLOCKED_BIDI: u64 = 0x190b_4d43;
+    /// 単方向ストリーム数の上限で開けなかった (同 §5.6.3)。
+    pub const WT_STREAMS_BLOCKED_UNI: u64 = 0x190b_4d44;
+    /// ストリーム単位の上限。HTTP/2 版 (draft-ietf-webtrans-http2 §6.6) のもので、
+    /// HTTP/3 では**禁止** — 受け取ったらセッションエラー (draft-ietf-webtrans-http3-16
+    /// §5.4 の MUST)。ストリーム単位の窓は QUIC が持つ。
+    pub const WT_MAX_STREAM_DATA: u64 = 0x190b_4d3e;
+    /// ストリーム単位で送れなかった。同じく HTTP/2 版 (同 §6.9) のもので、禁止。
+    pub const WT_STREAM_DATA_BLOCKED: u64 = 0x190b_4d42;
 }
+
+/// フロー制御のカプセル (draft-ietf-webtrans-http3-16 §5.6 の "flow control capsules")。
+///
+/// どれも値は可変長整数 1 つ。フロー制御が無効なら受け手は無視する (同 §5.1)。
+pub const FLOW_CONTROL_CAPSULE_TYPES: [u64; 6] = [
+    capsule_types::WT_MAX_DATA,
+    capsule_types::WT_MAX_STREAMS_BIDI,
+    capsule_types::WT_MAX_STREAMS_UNI,
+    capsule_types::WT_DATA_BLOCKED,
+    capsule_types::WT_STREAMS_BLOCKED_BIDI,
+    capsule_types::WT_STREAMS_BLOCKED_UNI,
+];
+
+/// HTTP/3 で禁止されたカプセル (draft-ietf-webtrans-http3-16 §5.4)。
+pub const PROHIBITED_CAPSULE_TYPES: [u64; 2] =
+    [capsule_types::WT_MAX_STREAM_DATA, capsule_types::WT_STREAM_DATA_BLOCKED];
 
 /// 終了理由の最大長 (draft-ietf-webtrans-http3-16 §6)。
 ///
@@ -48,6 +82,13 @@ pub enum Capsule<'a> {
     CloseSession(CloseSession<'a>),
     /// DRAIN_WEBTRANSPORT_SESSION。値は空。
     DrainSession,
+    /// フロー制御のカプセル ([`FLOW_CONTROL_CAPSULE_TYPES`] のどれか)。
+    FlowControl {
+        /// カプセル型。
+        capsule_type: u64,
+        /// `Maximum Data` か `Maximum Streams`。
+        maximum: u64,
+    },
     /// 本実装が解釈しないカプセル。読み飛ばしてよい (RFC 9297 §3.2)。
     Unknown {
         /// カプセル型。
@@ -72,8 +113,23 @@ pub fn decode_capsule<'a>(reader: &mut Reader<'a>) -> Result<Capsule<'a>, CodecE
             }
             Ok(Capsule::DrainSession)
         }
+        _ if FLOW_CONTROL_CAPSULE_TYPES.contains(&capsule_type) => {
+            Ok(Capsule::FlowControl { capsule_type, maximum: decode_flow_control_value(value)? })
+        }
         _ => Ok(Capsule::Unknown { capsule_type, value }),
     }
+}
+
+/// フロー制御のカプセルの値を読む。可変長整数 1 つで、ちょうど値を埋めること。
+///
+/// 余りがあるものを通すと、後ろに何を載せても読み手ごとに解釈が割れる。
+pub fn decode_flow_control_value(value: &[u8]) -> Result<u64, CodecError> {
+    let mut reader = Reader::new(value);
+    let maximum = reader.read_var_int()?.to_u64();
+    if !reader.is_empty() {
+        return Err(CodecError::MalformedField);
+    }
+    Ok(maximum)
 }
 
 /// CLOSE_WEBTRANSPORT_SESSION の値部分を読む。
@@ -100,11 +156,35 @@ pub fn encode_capsule(capsule: &Capsule<'_>, writer: &mut Writer<'_>) -> Result<
             writer.write_var_int_from(capsule_types::DRAIN_WEBTRANSPORT_SESSION)?;
             writer.write_var_int_from(0)
         }
+        Capsule::FlowControl { capsule_type, maximum } => {
+            encode_flow_control(*capsule_type, *maximum, writer)
+        }
         Capsule::Unknown { capsule_type, value } => {
             writer.write_var_int_from(*capsule_type)?;
             writer.write_length_prefixed(value)
         }
     }
+}
+
+/// フロー制御のカプセルを書き出す。
+///
+/// **型は [`FLOW_CONTROL_CAPSULE_TYPES`] に限る。** 禁止された型
+/// ([`PROHIBITED_CAPSULE_TYPES`]) や別の型を同じ形で書けると、受け手に
+/// セッションを落とされるものをこちらから送り出せる。
+fn encode_flow_control(
+    capsule_type: u64,
+    maximum: u64,
+    writer: &mut Writer<'_>,
+) -> Result<(), CodecError> {
+    if !FLOW_CONTROL_CAPSULE_TYPES.contains(&capsule_type) {
+        return Err(CodecError::MalformedField);
+    }
+    let mut value = [0u8; 8];
+    let mut value_writer = Writer::new(&mut value);
+    value_writer.write_var_int_from(maximum)?;
+    let value_len = value_writer.to_position();
+    writer.write_var_int_from(capsule_type)?;
+    writer.write_length_prefixed(&value[..value_len])
 }
 
 /// CLOSE_WEBTRANSPORT_SESSION を書き出す。
@@ -193,6 +273,46 @@ mod tests {
     #[test]
     fn preserves_an_unknown_capsule_for_the_caller_to_skip() {
         round_trip(Capsule::Unknown { capsule_type: 0x1234, value: b"opaque" });
+    }
+
+    #[test]
+    fn round_trips_every_flow_control_capsule() {
+        for capsule_type in FLOW_CONTROL_CAPSULE_TYPES {
+            round_trip(Capsule::FlowControl { capsule_type, maximum: 1 << 40 });
+        }
+    }
+
+    #[test]
+    fn pins_the_flow_control_capsule_types_to_the_draft() {
+        // draft-ietf-webtrans-http3-16 §9.6 と draft-ietf-webtrans-http2-13 §6.6、§6.9。
+        // 連番で 1 つずれやすいので、型ごとに固定する。
+        assert_eq!(capsule_types::WT_MAX_DATA, 0x190B_4D3D);
+        assert_eq!(capsule_types::WT_MAX_STREAM_DATA, 0x190B_4D3E);
+        assert_eq!(capsule_types::WT_MAX_STREAMS_BIDI, 0x190B_4D3F);
+        assert_eq!(capsule_types::WT_MAX_STREAMS_UNI, 0x190B_4D40);
+        assert_eq!(capsule_types::WT_DATA_BLOCKED, 0x190B_4D41);
+        assert_eq!(capsule_types::WT_STREAM_DATA_BLOCKED, 0x190B_4D42);
+        assert_eq!(capsule_types::WT_STREAMS_BLOCKED_BIDI, 0x190B_4D43);
+        assert_eq!(capsule_types::WT_STREAMS_BLOCKED_UNI, 0x190B_4D44);
+    }
+
+    #[test]
+    fn rejects_a_flow_control_value_with_trailing_bytes() {
+        assert_eq!(decode_flow_control_value(&[0x05, 0x00]), Err(CodecError::MalformedField));
+        assert_eq!(decode_flow_control_value(&[]), Err(CodecError::UnexpectedEnd));
+        assert_eq!(decode_flow_control_value(&[0x05]), Ok(5));
+    }
+
+    #[test]
+    fn refuses_to_write_a_prohibited_capsule_in_the_flow_control_shape() {
+        let mut buffer = [0u8; 32];
+        for capsule_type in PROHIBITED_CAPSULE_TYPES {
+            let mut writer = Writer::new(&mut buffer);
+            assert_eq!(
+                encode_capsule(&Capsule::FlowControl { capsule_type, maximum: 1 }, &mut writer),
+                Err(CodecError::MalformedField)
+            );
+        }
     }
 
     #[test]

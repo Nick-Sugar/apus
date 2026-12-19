@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    NuGet パッケージを 1 つも参照しない。QUIC は .NET 本体の `System.Net.Quic`
+    (中身は msquic) で足り、HTTP/3 から上はこのディレクトリで組む。
+
+    **依存を足すなら `.github/workflows/audit.yml` と `.github/dependabot.yml` にも
+    足すこと。** いまは監査する依存グラフが無いので `nuget` の項目を置いていない。
+    検出と更新は対で置く。
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <RootNamespace>Apus.Sample</RootNamespace>
+    <AssemblyName>echo-client</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- 本体の `cargo clippy -D warnings` に合わせる。警告を残さない。 -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,25 @@
+# workflow が使う action の更新を追う。
+#
+# **固定と自動更新は対で使う。** `.github/workflows` の action は commit で固定して
+# あるので、上流が乗っ取られてもこちらのビルドは動かない。代わりに、上流が直した
+# 脆弱性もこちらには来ない。固定したまま放置すると、今度は古いままの action を
+# 使い続けることになる。ここで更新の PR を上げさせて、その差分を人が見てから通す。
+#
+# `cargo` は入れない — `Cargo.lock` を追跡していないので、`audit.yml` は毎回その場で
+# 解決する。つまり勧告が出れば、版を上げる PR を待たずに最新の互換版で解決される。
+# 追従の PR を上げても、見るものが二重になるだけ。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    # commit で固定した参照を、新しい commit と `# v4` のようなコメントごと
+    # 書き換えてくれる。
+    commit-message:
+      prefix: "chore(ci)"
+# `npm` も `nuget` も入れない。**見本 (`sample/`) は CI/CD で見ないと決めた**ので、
+# 検出 (`audit.yml`) が無いところに更新だけ置かない — 検出と更新は対で置く。
+# `sample/nextjs/package-lock.json` は追跡してあるぶん放っておくと版が古いまま
+# 残るので、**そちらは手で `npm audit` を回すこと。** 理由は `README.md` にある。

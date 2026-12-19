@@ -1,4 +1,4 @@
-//! rustport のサーバと rustport のクライアントを突き合わせる結合テスト。
+//! apus のサーバと apus のクライアントを突き合わせる結合テスト。
 //!
 //! [`web_transport_sessions`] がクライアントを手書きの quinn サーバで試すのに対し、
 //! こちらは両端とも本クレートを使う。確かめるのは、片方だけでは見えない対称性 —
@@ -9,8 +9,8 @@
 
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustport::infrastructure::transports::{build_server_tls_config, build_tls_config};
-use rustport::{
+use apus::infrastructure::transports::{build_server_tls_config, build_tls_config};
+use apus::{
     Error, IncomingSession, Session, SessionConfig, WebTransportClient, WebTransportConnection,
     WebTransportServer,
 };
@@ -92,7 +92,7 @@ impl Pair {
     }
 
     /// クライアントからセッションを開く。
-    async fn open_session(&self) -> rustport::Result<Session> {
+    async fn open_session(&self) -> apus::Result<Session> {
         let authority = format!("localhost:{}", self.address.port());
         let config = SessionConfig::new(&authority, "/echo");
         tokio::time::timeout(DEADLINE, self.client.connect(self.address, &config))
@@ -267,6 +267,105 @@ async fn opens_a_unidirectional_stream_in_both_directions() {
     assert_eq!(body, b"server says");
 }
 
+/// フロー制御を跨ぐ転送に使うストリーム数。
+const BULK_STREAM_COUNT: usize = 4;
+
+/// 1 本あたりの転送量。`DEFAULT_STREAM_RECEIVE_WINDOW` (1.25 MB) より大きい。
+const BULK_PAYLOAD_LEN: usize = 3 * 1024 * 1024;
+
+/// 大きな転送を待つ上限。debug ビルドの CI でも余裕があるように取る。
+const BULK_DEADLINE: Duration = Duration::from_secs(60);
+
+// 合計が接続全体の窓を超えていないと、窓が滑ることを確かめたことにならない。
+const _: () = assert!(
+    BULK_STREAM_COUNT * BULK_PAYLOAD_LEN
+        > apus::infrastructure::transports::DEFAULT_RECEIVE_WINDOW as usize
+);
+// 1 本ぶんも窓を超えていること。超えないと 1 本あたりの窓は 1 度も滑らない。
+const _: () = assert!(
+    BULK_PAYLOAD_LEN
+        > apus::infrastructure::transports::DEFAULT_STREAM_RECEIVE_WINDOW as usize
+);
+
+#[tokio::test]
+async fn carries_more_than_the_receive_windows_hold_at_once() {
+    // **窓を有限にしたことで正当な転送が詰まらないこと。** `build_transport_config`
+    // は接続全体の受信窓を 10 MB、1 本あたりを 1.25 MB に絞っている。quinn の
+    // 既定は接続全体が `VarInt::MAX` で、絞らないと本数 × 1 本あたり
+    // (128 × 1.25 MB = 160 MB) を無認証の相手 1 本ごとに握らせられる。
+    //
+    // 絞る代わりに、窓を跨ぐ転送は「読んだぶんだけ窓が滑る」ことに頼る。合計
+    // 12 MiB を 4 本へ同時に流して、どちらの窓も滑ることを固定する。片方でも
+    // 滑らなければここで止まる。
+    //
+    // セッション単位のフロー制御 (draft-ietf-webtrans-http3-16 §5.4) の窓
+    // (`LOCAL_FLOW_LIMITS.max_data`、5 MB) も跨ぐ。読んだぶんの `WT_MAX_DATA` が
+    // 相手に届かなければ、ここで止まる。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    let transfer = async {
+        // **先に 4 本とも開く。** 見出しを書く前に本文を流し始めると、開くほうが
+        // 送信側の窓を待つことになり、確かめたいものと別のところで詰まりうる。
+        let opening = async {
+            let mut streams = Vec::new();
+            for _ in 0..BULK_STREAM_COUNT {
+                streams.push(client_session.open_bi().await.expect("can open"));
+            }
+            streams
+        };
+        let accepting = async {
+            let mut streams = Vec::new();
+            for _ in 0..BULK_STREAM_COUNT {
+                streams.push(server_session.accept_bi().await.expect("can accept"));
+            }
+            streams
+        };
+        let (outgoing, incoming) = tokio::join!(opening, accepting);
+
+        let writers: Vec<_> = outgoing
+            .into_iter()
+            .map(|(mut send, receive)| {
+                tokio::spawn(async move {
+                    send.write_all(&vec![0xa5u8; BULK_PAYLOAD_LEN]).await.expect("can write");
+                    send.finish().expect("can finish");
+                    // 受信側を落とすと STOP_SENDING が飛ぶ。書き終わるまで持つ。
+                    drop(receive);
+                })
+            })
+            .collect();
+        let readers: Vec<_> = incoming
+            .into_iter()
+            .map(|(send, mut receive)| {
+                tokio::spawn(async move {
+                    let body = receive.read_to_end(BULK_PAYLOAD_LEN).await.expect("valid stream");
+                    drop(send);
+                    body
+                })
+            })
+            .collect();
+
+        for writer in writers {
+            writer.await.expect("the writer finishes");
+        }
+        let mut bodies = Vec::new();
+        for reader in readers {
+            bodies.push(reader.await.expect("the reader finishes"));
+        }
+        bodies
+    };
+
+    let bodies = tokio::time::timeout(BULK_DEADLINE, transfer)
+        .await
+        .expect("the windows slide instead of wedging");
+
+    assert_eq!(bodies.len(), BULK_STREAM_COUNT);
+    for body in &bodies {
+        assert_eq!(body.len(), BULK_PAYLOAD_LEN, "every byte must arrive");
+        assert!(body.iter().all(|byte| *byte == 0xa5), "the payload must survive intact");
+    }
+}
+
 #[tokio::test]
 async fn surfaces_a_rejection_as_a_connect_error() {
     let pair = Pair::start();
@@ -281,7 +380,7 @@ async fn surfaces_a_rejection_as_a_connect_error() {
     assert!(
         matches!(
             outcome,
-            Err(Error::Http3(rustport::domain::errors::Http3ErrorCode::ConnectError))
+            Err(Error::Http3(apus::domain::errors::Http3ErrorCode::ConnectError))
         ),
         "expected the 403 to surface as a connect error, got {outcome:?}"
     );
@@ -300,6 +399,26 @@ async fn closes_the_connection_when_rejecting_outright() {
     // 応答を読めれば CONNECT エラー、間に合わなければ接続断。どちらでも失敗する
     // ことが要点で、成功してはいけない。
     assert!(outcome.is_err(), "a rejected connect must not yield a session");
+}
+
+#[tokio::test]
+async fn never_writes_a_rejection_the_client_would_read_as_success() {
+    // 2xx は「確立した」を意味する。断るつもりで 2xx を渡せてしまうと、
+    // サーバは台帳に載せていないのにクライアントだけがセッションが立ったと
+    // 考える。状態コードを変数で組み立てる応用では起こりうる取り違えなので、
+    // ライブラリ側で閉じる。
+    let pair = Pair::start();
+    let accepting = async {
+        let incoming = pair.accept_request().await;
+        let outcome = incoming.reject(200).await;
+        assert!(outcome.is_err(), "a 2xx must not be usable as a refusal");
+    };
+    let connecting = pair.open_session();
+    let (_, outcome) = tokio::join!(accepting, connecting);
+
+    // 書かずに失敗するので CONNECT ストリームはリセットされる。クライアントは
+    // 期限を待たずに失敗を知る。確立してはいけないことが要点。
+    assert!(outcome.is_err(), "the client must not believe the session was established");
 }
 
 #[tokio::test]
@@ -700,7 +819,7 @@ async fn stops_the_peer_from_opening_sessions_after_goaway() {
 
     // 1 回目は最大値。RFC 9114 §5.2 の 1 段階目で、「新しい要求を作るな」とだけ
     // 伝える。実際に処理する範囲は 2 回目で通知する。
-    assert_eq!(identifier, rustport::presentation::connections::SERVER_GOAWAY_MAXIMUM);
+    assert_eq!(identifier, apus::presentation::connections::SERVER_GOAWAY_MAXIMUM);
 
     let refused = client_connection.open_session("/echo", None).await;
     assert!(
@@ -723,7 +842,7 @@ async fn narrows_the_goaway_identifier_on_the_second_pass() {
 
     server_connection.send_goaway().await.expect("can send");
     let first = server_connection.peek_goaway_sent().expect("an identifier was sent");
-    assert_eq!(first, rustport::presentation::connections::SERVER_GOAWAY_MAXIMUM);
+    assert_eq!(first, apus::presentation::connections::SERVER_GOAWAY_MAXIMUM);
 
     server_connection.send_goaway().await.expect("can send twice");
     let second = server_connection.peek_goaway_sent().expect("an identifier was sent");
@@ -860,4 +979,251 @@ async fn reports_the_close_capsule_to_the_other_end() {
 
     assert_eq!(info.code, 9);
     assert_eq!(info.to_reason(), "goodbye");
+}
+
+#[tokio::test]
+async fn carries_a_kilobyte_long_path_to_the_server() {
+    // 以前は CONNECT のヘッダブロックを 512 バイトの固定領域で組んでいて、
+    // 長いトークンを載せた `:path` は `open_bi` の後で書けずに失敗した。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let client_connection = client_session.peek_connection().clone();
+    let server_connection = server_session.peek_connection().clone();
+
+    let path = format!("/echo?token={}", "Zq9-x7Kb".repeat(128));
+    let opening = client_connection.open_session(&path, None);
+    let accepting = async {
+        let incoming = pair.accept_on(&server_connection).await;
+        let seen = incoming.peek_request().path.clone();
+        (incoming.accept().await.expect("can accept"), seen)
+    };
+    let (opened, (_accepted, seen)) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(opening, accepting) })
+            .await
+            .expect("the session establishes within the deadline");
+
+    assert!(opened.expect("a long path fits the advertised limit").is_ready());
+    assert_eq!(seen, path);
+}
+
+#[tokio::test]
+async fn names_only_the_processed_range_in_the_second_goaway() {
+    // 1 回目の GOAWAY の後に届いた要求は `H3_REQUEST_REJECTED` で断る。断った
+    // ものを 2 回目の識別子に含めると「処理した」と告げることになり、相手は
+    // 再試行しなくなる (RFC 9114 §5.2)。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let client_connection = client_session.peek_connection().clone();
+    let server_connection = server_session.peek_connection().clone();
+
+    // GOAWAY が届く前に 2 本目 (ストリーム 4) を送らせる。
+    let late = tokio::spawn(async move { client_connection.open_session("/echo", None).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    server_connection.send_goaway().await.expect("can send");
+    // 届いていた 2 本目を取り出させる。線より後なので断られ、受け口には出てこない。
+    let accepted =
+        tokio::time::timeout(Duration::from_millis(500), server_connection.accept_session()).await;
+    assert!(accepted.is_err(), "a request after the line must not reach the application");
+
+    let refused = tokio::time::timeout(DEADLINE, late)
+        .await
+        .expect("the refusal arrives within the deadline")
+        .expect("the task does not panic");
+    assert!(refused.is_err(), "the late request must be refused, got {refused:?}");
+
+    server_connection.send_goaway().await.expect("can send twice");
+    assert_eq!(
+        server_connection.peek_goaway_sent(),
+        Some(4),
+        "stream 4 was refused, so the second goaway must still name 4"
+    );
+}
+
+#[tokio::test]
+async fn reserves_the_last_session_slot_for_only_one_concurrent_opener() {
+    // 上限の判定と確保が分かれていると、並行した 2 本がどちらも空きを見て
+    // CONNECT を送り、片方は相手の 429 で落ちる。こちらで先に断ること。
+    let identity = Identity::generate();
+    let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid literal");
+    let server_tls =
+        build_server_tls_config(vec![identity.certificate.clone()], identity.private_key)
+            .expect("certificate matches the key");
+    let server = WebTransportServer::bind_with_tls(bind, server_tls)
+        .expect("can bind")
+        .with_max_sessions(1);
+    let address = server.read_local_address().expect("bound");
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity.certificate).expect("valid certificate");
+    let client_tls = build_tls_config(roots).expect("ring provider is available");
+    let client = WebTransportClient::with_tls(client_tls).expect("can bind");
+
+    let authority = format!("localhost:{}", address.port());
+    let config = SessionConfig::new(&authority, "/only");
+
+    let opening = async {
+        let connection = client.connect_shared(address, &config).await.expect("established");
+        let (first, second) = tokio::join!(
+            connection.open_session("/first", None),
+            connection.open_session("/second", None)
+        );
+        (connection, first, second)
+    };
+    let accepting = async {
+        let connection = tokio::time::timeout(DEADLINE, server.accept())
+            .await
+            .expect("a connection arrives")
+            .expect("still open")
+            .expect("http/3 setup succeeds");
+        let session = connection
+            .accept_session()
+            .await
+            .expect("valid request")
+            .accept()
+            .await
+            .expect("can accept");
+        (connection, session)
+    };
+    let ((_client_connection, first, second), (_server_connection, _session)) =
+        tokio::time::timeout(DEADLINE, async { tokio::join!(opening, accepting) })
+            .await
+            .expect("one session establishes and the other is refused locally");
+
+    let outcomes = [first, second];
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+    assert!(
+        outcomes.iter().any(|outcome| matches!(outcome, Err(Error::WouldExceedSessionLimit))),
+        "the loser must be refused locally, not by the peer's 429"
+    );
+}
+
+#[tokio::test]
+async fn delivers_the_application_code_of_a_reset_unchanged() {
+    // ワイヤでは draft-ietf-webtrans-http3-16 §4.4 の範囲へ写し、受け手で戻す。
+    // 0x10c は素のまま載せると H3_REQUEST_CANCELLED と取り違えられる値。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    let (mut send, _client_receive) = client_session.open_bi().await.expect("can open");
+    send.write_all(b"partial").await.expect("can write");
+    // 受け手がストリームを受け取ってから打ち切る。先に打ち切ると、見出しを
+    // 読む前にリセットが届き、ストリームが応用まで届かない。
+    let (_server_send, mut receive) = tokio::time::timeout(DEADLINE, server_session.accept_bi())
+        .await
+        .expect("the stream arrives")
+        .expect("can accept");
+    let mut first = [0u8; 7];
+    receive.read_exact(&mut first).await.expect("reads what was written");
+
+    send.reset(0x10c).expect("can reset");
+    let mut rest = [0u8; 16];
+    let outcome = tokio::time::timeout(DEADLINE, receive.read(&mut rest))
+        .await
+        .expect("the reset arrives within the deadline");
+    assert!(
+        matches!(outcome, Err(Error::Application(Some(0x10c)))),
+        "unexpected outcome: {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn ends_a_held_stream_when_the_peer_closes_the_session() {
+    // draft-ietf-webtrans-http3-16 §6: セッションが終わったら配下のストリームを
+    // WT_SESSION_GONE で閉じる。応用が握っているストリームの読み取りが返らないと、
+    // 読み手のタスクが残り続ける。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    let (mut send, _client_receive) = client_session.open_bi().await.expect("can open");
+    // 見出しを相手へ届けるために 1 バイト書く。FIN は立てない。
+    send.write_all(b"x").await.expect("can write");
+    let (_server_send, mut receive) = tokio::time::timeout(DEADLINE, server_session.accept_bi())
+        .await
+        .expect("the stream arrives")
+        .expect("can accept");
+    let mut first = [0u8; 1];
+    receive.read_exact(&mut first).await.expect("reads the byte");
+
+    client_session.close(0, "bye").await.expect("can close");
+
+    let mut rest = [0u8; 16];
+    let outcome = tokio::time::timeout(TEARDOWN_DEADLINE, receive.read(&mut rest))
+        .await
+        .expect("the read must not wait forever once the session is gone");
+    assert!(outcome.is_err(), "a stream of a closed session must not yield data: {outcome:?}");
+    drop(send);
+}
+
+/// アプリケーションプロトコルを提示してクライアントからセッションを開く。
+async fn open_session_offering(pair: &Pair, protocols: &[&str]) -> apus::Result<Session> {
+    let authority = format!("localhost:{}", pair.address.port());
+    let config = SessionConfig::new(&authority, "/echo").with_protocols(protocols);
+    tokio::time::timeout(DEADLINE, pair.client.connect(pair.address, &config))
+        .await
+        .expect("connect finishes within the deadline")
+}
+
+#[tokio::test]
+async fn negotiates_an_application_protocol() {
+    // draft-ietf-webtrans-http3-16 §3.3。サーバは提示された一覧から 1 つ選ぶ。
+    let pair = Pair::start();
+    let accepting = async {
+        let incoming = pair.accept_request().await;
+        let offered = incoming.peek_request().available_protocols.clone();
+        (offered, incoming.accept_with_protocol("echo/1").await.expect("can accept"))
+    };
+    let connecting = open_session_offering(&pair, &["echo/2", "echo/1"]);
+    let ((offered, server_session), client_session) = tokio::join!(accepting, connecting);
+    let client_session = client_session.expect("session is established");
+
+    assert_eq!(offered, ["echo/2", "echo/1"]);
+    assert_eq!(server_session.peek_protocol(), Some("echo/1"));
+    assert_eq!(client_session.peek_protocol(), Some("echo/1"));
+}
+
+#[tokio::test]
+async fn leaves_the_protocol_unset_when_nothing_was_offered() {
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    assert_eq!(client_session.peek_protocol(), None);
+    assert_eq!(server_session.peek_protocol(), None);
+}
+
+#[tokio::test]
+async fn refuses_to_select_a_protocol_the_client_did_not_offer() {
+    // 一覧の外を選べば、クライアントは WT_ALPN_ERROR で閉じるしかない。書く前に止める。
+    let pair = Pair::start();
+    let accepting = async {
+        let incoming = pair.accept_request().await;
+        incoming.accept_with_protocol("echo/3").await
+    };
+    let connecting = open_session_offering(&pair, &["echo/2", "echo/1"]);
+    let (selected, client_session) = tokio::join!(accepting, connecting);
+
+    assert!(
+        matches!(selected, Err(Error::Http3(apus::domain::errors::Http3ErrorCode::AlpnError))),
+        "got {selected:?}"
+    );
+    assert!(client_session.is_err(), "the client must not believe the session was established");
+}
+
+#[tokio::test]
+async fn fails_to_open_when_the_server_ignores_the_offer() {
+    // 提示したのに選ばれなかった。同 §3.3 は WT_ALPN_ERROR で閉じることを求める。
+    let pair = Pair::start();
+    let accepting = async {
+        let incoming = pair.accept_request().await;
+        incoming.accept().await.expect("can accept")
+    };
+    let connecting = open_session_offering(&pair, &["echo/1"]);
+    let (_server_session, client_session) = tokio::join!(accepting, connecting);
+
+    assert!(
+        matches!(
+            client_session,
+            Err(Error::Http3(apus::domain::errors::Http3ErrorCode::AlpnError))
+        ),
+        "got {client_session:?}"
+    );
 }

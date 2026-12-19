@@ -25,6 +25,30 @@ pub mod frame_types {
     pub const MAX_PUSH_ID: u64 = 0x0d;
 }
 
+/// HTTP/3 で予約されたフレーム型 (RFC 9114 §7.2.8, §11.2.1)。
+///
+/// HTTP/2 で定義され、HTTP/3 に対応するものが無いもの。順に PRIORITY (0x02)、
+/// PING (0x06)、WINDOW_UPDATE (0x08)、CONTINUATION (0x09)。同 §7.2.8 は
+/// 「受け取ったら `H3_FRAME_UNEXPECTED` の接続エラーとして扱わなければならない」
+/// と定める。
+///
+/// **知らない型として読み飛ばしてはならない。** RFC 9114 §9 の「知らないフレームは
+/// 無視してよい」はこれらを除く。無視すると、HTTP/2 のフレームをそのまま流す
+/// 壊れた相手や中継を黙って通すことになる。SETTINGS 側で同じ理由から
+/// `RESERVED_SETTINGS` を拒んでいるので、フレーム側だけ緩いのは筋が通らない。
+pub const RESERVED_FRAME_TYPES: [u64; 4] = [0x02, 0x06, 0x08, 0x09];
+
+/// HTTP/3 で予約された SETTINGS 識別子 (RFC 9114 §7.2.4.1)。
+///
+/// HTTP/2 で定義され、HTTP/3 に対応するものが無いもの。順に ENABLE_PUSH (0x02)、
+/// MAX_CONCURRENT_STREAMS (0x03)、INITIAL_WINDOW_SIZE (0x04)、MAX_FRAME_SIZE (0x05)。
+/// 同節は「送ってはならず、受け取ったら `H3_SETTINGS_ERROR` の接続エラーとして
+/// 扱わなければならない」と定める。
+///
+/// [`RESERVED_FRAME_TYPES`] と並べて置く。どちらも同じ理由で存在し、片方だけを
+/// 見ていると HTTP/2 の残りを黙って通す。
+pub const RESERVED_SETTINGS: [u64; 4] = [0x02, 0x03, 0x04, 0x05];
+
 /// HTTP/3 設定識別子 (RFC 9114 §11.2.2 と各拡張)。
 pub mod settings {
     /// QPACK 動的テーブルの最大容量。
@@ -41,7 +65,8 @@ pub mod settings {
     ///
     /// draft-ietf-webtrans-http3 の -07 から -13 頃の形。**draft-16 には無い。**
     /// -16 §5.2 は同時セッション数を SETTINGS ではなく `H3_REQUEST_REJECTED` と
-    /// HTTP 429 で絞る形に変えている (本クレートのサーバは 429 を返すので、
+    /// HTTP 429 で絞る形に変えている (本クレートのサーバは上限を超えた要求を
+    /// フロー制御が有効なら 429、無効なら `H3_REQUEST_REJECTED` で断るので、
     /// そちらの求めるところは満たしている)。出し続けているのは、途中の版を
     /// 実装した相手と話せなくする理由がないため。
     pub const WEBTRANSPORT_MAX_SESSIONS: u64 = 0xc671_706a;
@@ -55,6 +80,16 @@ pub mod settings {
     /// draft-16 §9.2 はさらに別の `SETTINGS_WT_ENABLED` (0x2c7cf000) を登録して
     /// いるが、実測したブラウザはまだ出さない。出す相手が現れたら足す。
     pub const ENABLE_WEBTRANSPORT: u64 = 0x2b60_3742;
+    /// 相手が 1 セッションに開いてよい単方向ストリーム数の初期値
+    /// (draft-ietf-webtrans-http3-16 §5.5.1、§9.2 "Value: 0x2b64")。既定は 0。
+    ///
+    /// 以下の 3 つのどれかを両端が 0 以外で送ると、セッション単位のフロー制御が
+    /// 有効になる (同 §5.1)。接続上のすべてのセッションに掛かる。
+    pub const WT_INITIAL_MAX_STREAMS_UNI: u64 = 0x2b64;
+    /// 双方向ストリーム数の初期値 (同 §5.5.2、§9.2 "Value: 0x2b65")。既定は 0。
+    pub const WT_INITIAL_MAX_STREAMS_BIDI: u64 = 0x2b65;
+    /// 1 セッションの本体データ量の初期値 (同 §5.5.3、§9.2 "Value: 0x2b61")。既定は 0。
+    pub const WT_INITIAL_MAX_DATA: u64 = 0x2b61;
 }
 
 /// 一方向ストリームの種別 (RFC 9114 §6.2 と各拡張)。
@@ -120,8 +155,15 @@ pub enum Http3Frame<'a> {
 }
 
 /// HTTP/3 フレームを 1 つ復号する。
+///
+/// [`RESERVED_FRAME_TYPES`] は [`Http3Frame::Unknown`] にしない。あちらは
+/// 「無視してよい」の印なので、無視してはならない型をそこへ入れると、呼び出し側は
+/// 正しく扱いようがなくなる。
 pub fn decode_http3_frame<'a>(reader: &mut Reader<'a>) -> Result<Http3Frame<'a>, CodecError> {
     let frame_type = reader.read_var_int()?.to_u64();
+    if RESERVED_FRAME_TYPES.contains(&frame_type) {
+        return Err(CodecError::MalformedField);
+    }
     let payload = reader.read_length_prefixed()?;
     match frame_type {
         frame_types::DATA => Ok(Http3Frame::Data { payload }),
@@ -149,10 +191,20 @@ fn read_single_var_int(payload: &[u8]) -> Result<u64, CodecError> {
 }
 
 /// HTTP/3 フレームを 1 つ符号化する。
+///
+/// **[`RESERVED_FRAME_TYPES`] は書けない。** 読む側で「受け取ったら接続エラー」と
+/// している型を、こちらから送り出せる形にはしない。[`Http3Frame::Unknown`] は
+/// 公開されているので、GREASE を通す利用者が受け取った型をそのまま転記する形が
+/// ありうる。復号器がその型を `Unknown` にしないのと対になる判定。
 pub fn encode_http3_frame(
     frame: &Http3Frame<'_>,
     writer: &mut Writer<'_>,
 ) -> Result<(), CodecError> {
+    if let Http3Frame::Unknown { frame_type, .. } = frame {
+        if RESERVED_FRAME_TYPES.contains(frame_type) {
+            return Err(CodecError::MalformedField);
+        }
+    }
     match frame {
         Http3Frame::Data { payload } => write_framed(writer, frame_types::DATA, payload),
         Http3Frame::Headers { block } => write_framed(writer, frame_types::HEADERS, block),
@@ -225,11 +277,18 @@ impl SettingIterator<'_> {
 }
 
 /// SETTINGS のペイロードを組み立てる。
+///
+/// **[`RESERVED_SETTINGS`] は書けない。** 受け取ったら接続を落とす識別子を、
+/// こちらから送り出せる形にはしない。読む側だけを厳しくしても、送る側が同じ表を
+/// 見ていなければ相手に落とされる。
 pub fn encode_settings(
     entries: &[(u64, u64)],
     writer: &mut Writer<'_>,
 ) -> Result<(), CodecError> {
     for (identifier, value) in entries {
+        if RESERVED_SETTINGS.contains(identifier) {
+            return Err(CodecError::MalformedField);
+        }
         writer.write_var_int_from(*identifier)?;
         writer.write_var_int_from(*value)?;
     }
@@ -252,25 +311,6 @@ pub fn encode_web_transport_unidirectional_header(
 ) -> Result<(), CodecError> {
     writer.write_var_int_from(stream_types::WEBTRANSPORT_UNIDIRECTIONAL)?;
     writer.write_var_int(session_id.to_stream_id().to_var_int())
-}
-
-/// ストリーム見出しを読み、WebTransport セッション ID を取り出す。
-///
-/// 見出しの信号値・ストリーム型が WebTransport のものでなければ [`None`] を返す。
-pub fn decode_web_transport_stream_header(
-    reader: &mut Reader<'_>,
-) -> Result<Option<SessionId>, CodecError> {
-    let signal = reader.read_var_int()?.to_u64();
-    let is_web_transport = signal == WEBTRANSPORT_BIDIRECTIONAL_SIGNAL
-        || signal == stream_types::WEBTRANSPORT_UNIDIRECTIONAL;
-    if !is_web_transport {
-        return Ok(None);
-    }
-    let stream_id = reader.read_var_int()?.to_u64();
-    let session_id = SessionId::try_from_stream_id(
-        crate::domain::values::stream_ids::StreamId::try_from_u64(stream_id)?,
-    )?;
-    Ok(Some(session_id))
 }
 
 #[cfg(test)]
@@ -305,6 +345,89 @@ mod tests {
     #[test]
     fn preserves_an_unknown_frame_for_the_caller_to_ignore() {
         round_trip(Http3Frame::Unknown { frame_type: 0x21, payload: b"greased" });
+    }
+
+    #[test]
+    fn refuses_the_frame_types_http3_reserved() {
+        // RFC 9114 §7.2.8。`Unknown` にすると「無視してよい」の印を付けることに
+        // なり、H3_FRAME_UNEXPECTED で落とすべきものを黙って通す。
+        for reserved in RESERVED_FRAME_TYPES {
+            let encoded = [reserved as u8, 0x00];
+            let mut reader = Reader::new(&encoded);
+            assert_eq!(
+                decode_http3_frame(&mut reader),
+                Err(CodecError::MalformedField),
+                "{reserved:#x} must not decode"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_to_encode_a_frame_type_it_would_refuse_to_decode() {
+        // 読む側で弾いている型を書く側で作れるままにしない。`Http3Frame::Unknown`
+        // は公開されているので、GREASE を通す利用者が受け取った型を転記しうる。
+        let mut buffer = [0u8; 32];
+        for reserved in RESERVED_FRAME_TYPES {
+            let mut writer = Writer::new(&mut buffer);
+            assert_eq!(
+                encode_http3_frame(&Http3Frame::Unknown { frame_type: reserved, payload: b"" }, &mut writer),
+                Err(CodecError::MalformedField),
+                "{reserved:#x} must not be written"
+            );
+        }
+        // GREASE は通す。弾きすぎると §9 に反する。
+        let mut writer = Writer::new(&mut buffer);
+        assert!(
+            encode_http3_frame(&Http3Frame::Unknown { frame_type: 0x21, payload: b"ok" }, &mut writer)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn names_the_four_settings_http2_left_behind() {
+        // ENABLE_PUSH, MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE。
+        // 値を取り違えると、HTTP/3 で定義されている設定まで巻き込む。
+        assert_eq!(RESERVED_SETTINGS, [0x02, 0x03, 0x04, 0x05]);
+        for defined in [
+            settings::QPACK_MAX_TABLE_CAPACITY,
+            settings::MAX_FIELD_SECTION_SIZE,
+            settings::QPACK_BLOCKED_STREAMS,
+            settings::ENABLE_CONNECT_PROTOCOL,
+            settings::H3_DATAGRAM,
+            settings::WEBTRANSPORT_MAX_SESSIONS,
+            settings::ENABLE_WEBTRANSPORT,
+            settings::WT_INITIAL_MAX_STREAMS_UNI,
+            settings::WT_INITIAL_MAX_STREAMS_BIDI,
+            settings::WT_INITIAL_MAX_DATA,
+        ] {
+            assert!(!RESERVED_SETTINGS.contains(&defined), "{defined:#x} is defined");
+        }
+    }
+
+    #[test]
+    fn pins_the_flow_control_settings_to_the_draft() {
+        // draft-ietf-webtrans-http3-16 §9.2 の登録値。記憶で書かない。
+        assert_eq!(settings::WT_INITIAL_MAX_STREAMS_UNI, 0x2b64);
+        assert_eq!(settings::WT_INITIAL_MAX_STREAMS_BIDI, 0x2b65);
+        assert_eq!(settings::WT_INITIAL_MAX_DATA, 0x2b61);
+    }
+
+    #[test]
+    fn names_the_four_frame_types_http2_left_behind() {
+        // PRIORITY, PING, WINDOW_UPDATE, CONTINUATION。値を取り違えると、
+        // 予約されていない型 (0x07 = GOAWAY など) まで巻き込む。
+        assert_eq!(RESERVED_FRAME_TYPES, [0x02, 0x06, 0x08, 0x09]);
+        for defined in [
+            frame_types::DATA,
+            frame_types::HEADERS,
+            frame_types::CANCEL_PUSH,
+            frame_types::SETTINGS,
+            frame_types::PUSH_PROMISE,
+            frame_types::GOAWAY,
+            frame_types::MAX_PUSH_ID,
+        ] {
+            assert!(!RESERVED_FRAME_TYPES.contains(&defined), "{defined:#x} is defined");
+        }
     }
 
     #[test]
@@ -345,40 +468,22 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_a_bidirectional_web_transport_stream_header() {
+    fn writes_a_bidirectional_web_transport_stream_header() {
+        // 信号値 0x41 (2 バイトの可変長整数) + セッションの CONNECT ストリーム ID 4。
         let session_id = SessionId::try_from_quarter_id(1).expect("client bidi");
         let mut buffer = [0u8; 16];
         let mut writer = Writer::new(&mut buffer);
         encode_web_transport_stream_header(session_id, &mut writer).expect("room");
-        let written = writer.to_position();
-
-        let mut reader = Reader::new(&buffer[..written]);
-        assert_eq!(
-            decode_web_transport_stream_header(&mut reader).expect("valid header"),
-            Some(session_id)
-        );
+        assert_eq!(writer.peek_written(), &[0x40, 0x41, 0x04]);
     }
 
     #[test]
-    fn round_trips_a_unidirectional_web_transport_stream_header() {
+    fn writes_a_unidirectional_web_transport_stream_header() {
+        // ストリーム型 0x54 (2 バイトの可変長整数) + CONNECT ストリーム ID 8。
         let session_id = SessionId::try_from_quarter_id(2).expect("client bidi");
         let mut buffer = [0u8; 16];
         let mut writer = Writer::new(&mut buffer);
         encode_web_transport_unidirectional_header(session_id, &mut writer).expect("room");
-        let written = writer.to_position();
-
-        let mut reader = Reader::new(&buffer[..written]);
-        assert_eq!(
-            decode_web_transport_stream_header(&mut reader).expect("valid header"),
-            Some(session_id)
-        );
-    }
-
-    #[test]
-    fn reports_a_stream_that_is_not_web_transport() {
-        // 制御ストリーム (型 0x00) は WebTransport ではない。
-        let encoded = [0x00u8];
-        let mut reader = Reader::new(&encoded);
-        assert_eq!(decode_web_transport_stream_header(&mut reader).expect("valid"), None);
+        assert_eq!(writer.peek_written(), &[0x40, 0x54, 0x08]);
     }
 }

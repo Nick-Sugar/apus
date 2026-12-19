@@ -52,6 +52,21 @@ pub enum Http3ErrorCode {
     ConnectError,
     /// 0x0110 HTTP/3 では処理できないため下位バージョンへ退避すべき。
     VersionFallback,
+    /// 0x0201 エンコーダストリームの命令を解釈できなかった (RFC 9204 §6 の
+    /// `QPACK_ENCODER_STREAM_ERROR`)。
+    QpackEncoderStreamError,
+    /// 0x0817b3dd アプリケーションプロトコルの交渉に失敗した
+    /// (draft-ietf-webtrans-http3-16 §3.3、§9.5 の `WT_ALPN_ERROR`)。
+    ///
+    /// 応用の符号ではなく HTTP/3 の符号。WT_CLOSE_SESSION に載せる応用の符号とは
+    /// 別の空間なので、CONNECT ストリームのリセットに使う。
+    AlpnError,
+    /// 0x045d4487 セッション単位のフロー制御に違反した
+    /// (draft-ietf-webtrans-http3-16 §5.6、§9.5 の `WT_FLOW_CONTROL_ERROR`)。
+    ///
+    /// [`Http3ErrorCode::AlpnError`] と同じく HTTP/3 の符号。CONNECT ストリームの
+    /// リセットでセッションを閉じるのに使う。
+    FlowControlError,
 }
 
 impl Http3ErrorCode {
@@ -76,6 +91,9 @@ impl Http3ErrorCode {
             Self::MessageError => 0x010e,
             Self::ConnectError => 0x010f,
             Self::VersionFallback => 0x0110,
+            Self::QpackEncoderStreamError => 0x0201,
+            Self::AlpnError => 0x0817_b3dd,
+            Self::FlowControlError => 0x045d_4487,
         }
     }
 }
@@ -91,10 +109,6 @@ pub enum CodecError {
     VarIntOverflow,
     /// 予約ビットや長さフィールドが仕様に反する。
     MalformedField,
-    /// 未知の型 ID を受け取った。
-    UnknownType(u64),
-    /// ハフマン符号化された文字列を受け取ったが、本実装は復号に対応していない。
-    UnsupportedHuffman,
 }
 
 /// クレート全体で共有するエラー型。
@@ -104,8 +118,13 @@ pub enum Error {
     Codec(CodecError),
     /// HTTP/3 層のプロトコル違反。
     Http3(Http3ErrorCode),
-    /// WebTransport のアプリケーション定義コードによる終了。
-    Application(u32),
+    /// 相手がストリームを打ち切った (受信側なら RESET_STREAM、送信側なら
+    /// STOP_SENDING)。
+    ///
+    /// 符号は WebTransport の応用定義値へ戻してある (draft-ietf-webtrans-http3-16
+    /// §4.4)。応用の範囲の外の符号 (`WT_SESSION_GONE` など) は [`None`] — 同節は
+    /// それを「符号なしのリセット」として応用へ渡すよう求める (SHOULD)。
+    Application(Option<u32>),
     /// 相手が WebTransport に必要な SETTINGS を出さなかった。
     WebTransportUnsupported,
     /// 相手が通知したセッション数の上限に達している。
@@ -239,7 +258,12 @@ impl fmt::Display for Error {
         match self {
             Self::Codec(error) => write!(formatter, "codec error: {error:?}"),
             Self::Http3(code) => write!(formatter, "http/3 error {:#x} ({code:?})", code.to_u64()),
-            Self::Application(code) => write!(formatter, "application error {code:#x}"),
+            Self::Application(Some(code)) => {
+                write!(formatter, "stream aborted with application error {code:#x}")
+            }
+            Self::Application(None) => {
+                formatter.write_str("stream aborted without an application error code")
+            }
             Self::WebTransportUnsupported => {
                 formatter.write_str("peer did not advertise webtransport support")
             }
@@ -298,6 +322,14 @@ mod tests {
         assert_eq!(Http3ErrorCode::MessageError.to_u64(), 0x010e);
         assert_eq!(Http3ErrorCode::ConnectError.to_u64(), 0x010f);
         assert_eq!(Http3ErrorCode::VersionFallback.to_u64(), 0x0110);
+        // RFC 9204 §6: "QPACK_ENCODER_STREAM_ERROR (0x0201)"。0x0200 は
+        // QPACK_DECOMPRESSION_FAILED、0x0202 は QPACK_DECODER_STREAM_ERROR で、
+        // ここも 1 つずれやすい。
+        assert_eq!(Http3ErrorCode::QpackEncoderStreamError.to_u64(), 0x0201);
+        // draft-ietf-webtrans-http3-16 §9.5: "Name: WT_ALPN_ERROR" "Value: 0x0817b3dd"。
+        assert_eq!(Http3ErrorCode::AlpnError.to_u64(), 0x0817_b3dd);
+        // 同 §9.5: "Name: WT_FLOW_CONTROL_ERROR" "Value: 0x045d4487"。
+        assert_eq!(Http3ErrorCode::FlowControlError.to_u64(), 0x045d_4487);
     }
 
     #[test]
@@ -321,6 +353,9 @@ mod tests {
             Http3ErrorCode::MessageError,
             Http3ErrorCode::ConnectError,
             Http3ErrorCode::VersionFallback,
+            Http3ErrorCode::QpackEncoderStreamError,
+            Http3ErrorCode::AlpnError,
+            Http3ErrorCode::FlowControlError,
         ];
         let mut values: Vec<u64> = codes.iter().map(|code| code.to_u64()).collect();
         values.sort_unstable();

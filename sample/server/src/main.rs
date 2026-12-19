@@ -84,7 +84,7 @@ const WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 /// チャットの部屋。発言の中身は解釈せず、受け取ったバイト列をそのまま配る。
 type ChatRoom = broadcast::Sender<Arc<[u8]>>;
 
-/// 接続を許すオリジン。ポートを除いた形で**完全一致**させる。
+/// 接続を許すオリジン。`ConnectRequest::matches_origin` で**完全一致**させる。
 ///
 /// **照合しないと任意のページから繋がれる。** WebTransport にプリフライトは無く、
 /// 同一オリジンポリシーも掛からないので、悪意あるページが利用者のブラウザを
@@ -92,7 +92,7 @@ type ChatRoom = broadcast::Sender<Arc<[u8]>>;
 ///
 /// 前方一致で書かない。`"https://example.com"` を接頭辞で照合すると
 /// `https://example.com.evil.com` が通る。ここは開発サーバのポートが起動ごとに
-/// 変わるだけなので、ポートを外してから丸ごと比べる。
+/// 変わるだけなので、ポートを書かずにおく (どのポートとも一致する)。
 const ALLOWED_ORIGINS: [&str; 2] = ["http://localhost", "http://127.0.0.1"];
 
 /// 指紋の書き出し先。Next.js の `public/` に置くと `/certificate.json` で取れる。
@@ -277,7 +277,8 @@ async fn route_request(incoming: IncomingSession, room: &ChatRoom) {
         let _ = incoming.reject(421).await;
         return;
     }
-    if !accepts_origin(request.origin.as_deref()) {
+    // `origin` が無い相手はブラウザではない。この見本はブラウザ相手なので断る。
+    if !request.matches_origin(&ALLOWED_ORIGINS) {
         println!("refused      origin {:?}", request.origin);
         let _ = incoming.reject(403).await;
         return;
@@ -287,31 +288,6 @@ async fn route_request(incoming: IncomingSession, room: &ChatRoom) {
         Ok(session) => drop(tokio::spawn(serve_session(Arc::new(session)))),
         Err(error) => eprintln!("accept failed: {error}"),
     }
-}
-
-/// 名乗ってきたオリジンを許すかどうかを決める。
-///
-/// `origin` が無い相手はブラウザではない。この例はブラウザ相手なので断る。
-/// ブラウザ以外も受けるサーバなら、ここは方針次第で変わる。
-fn accepts_origin(origin: Option<&str>) -> bool {
-    let Some(origin) = origin else {
-        return false;
-    };
-    ALLOWED_ORIGINS.contains(&strip_port(origin))
-}
-
-/// オリジンから末尾のポートを外す。
-///
-/// オリジンの直列形は `scheme://host` か `scheme://host:port`。末尾のコロンから
-/// 後ろが数字のときだけ落とす。`http://localhost` の `//` のコロンを取り違えない。
-fn strip_port(origin: &str) -> &str {
-    let Some((head, tail)) = origin.rsplit_once(':') else {
-        return origin;
-    };
-    if tail.is_empty() || !tail.bytes().all(|digit| digit.is_ascii_digit()) {
-        return origin;
-    }
-    head
 }
 
 /// 1 つのセッションで 3 つの経路を並行にエコーする。

@@ -87,7 +87,7 @@
 //!                 continue;
 //!             }
 //!             // `origin` の照合は省けない。しないと任意のページから繋がれる。
-//!             if incoming.peek_request().origin.as_deref() != Some("https://example.com") {
+//!             if !incoming.peek_request().matches_origin(&["https://example.com"]) {
 //!                 let _ = incoming.reject(403).await;
 //!                 continue;
 //!             }

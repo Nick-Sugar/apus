@@ -208,6 +208,7 @@ pub struct ConnectRequest {
     /// ブラウザからの接続を受けるサーバは、**許すオリジンの一覧と突き合わせ、
     /// 合わなければ拒否すること。** [`None`] を通してよいのは、ブラウザ以外の
     /// クライアントだけを相手にする場合に限る。ライブラリ側で決め打ちにはしない。
+    /// 突き合わせは [`ConnectRequest::matches_origin`] で済む。
     pub origin: Option<String>,
     /// `wt-available-protocols` に並んだアプリケーションプロトコル
     /// (draft-ietf-webtrans-http3-16 §3.3)。並びはクライアントの優先順。
@@ -217,6 +218,48 @@ pub struct ConnectRequest {
     /// 無視させるので、区別しない。選ぶなら
     /// [`crate::IncomingSession::accept_with_protocol`] へこの中の 1 つを渡す。
     pub available_protocols: Vec<String>,
+}
+
+impl ConnectRequest {
+    /// `origin` が `allowed` のどれかと一致するかを返す。`origin` が無ければ `false`。
+    ///
+    /// 比べ方は**完全一致**。前方一致にすると `https://example.com` が
+    /// `https://example.com.evil.com` を通す。ポートを書かない項目
+    /// (`https://example.com`) はそのホストの**どのポートとも**一致し、ポートを
+    /// 書いた項目 (`https://example.com:8443`) はそのポートとだけ一致する。
+    /// 開発中にポートが変わる `http://localhost` を 1 項目で許すための形。
+    ///
+    /// 大文字小文字は区別する。ブラウザはオリジンを小文字で直列化して送るので、
+    /// 一覧も小文字で書くこと。
+    ///
+    /// ```
+    /// # use apus::infrastructure::http3::ConnectRequest;
+    /// # let mut request = ConnectRequest::default();
+    /// request.origin = Some("http://localhost:3000".to_owned());
+    /// assert!(request.matches_origin(&["http://localhost"]));
+    /// assert!(!request.matches_origin(&["http://localhost:8080"]));
+    /// ```
+    #[must_use]
+    pub fn matches_origin(&self, allowed: &[&str]) -> bool {
+        let Some(origin) = self.origin.as_deref() else {
+            return false;
+        };
+        let bare = strip_port(origin);
+        allowed.iter().any(|&entry| entry == origin || entry == bare)
+    }
+}
+
+/// オリジンの直列形 (`scheme://host[:port]`) から末尾のポートを外す。
+///
+/// 末尾のコロンから後ろが数字のときだけ落とす。`scheme://` のコロンや、IPv6 の
+/// `[::1]` の中のコロンを取り違えない (後ろが `]` で終わるので数字だけにならない)。
+fn strip_port(origin: &str) -> &str {
+    match origin.rsplit_once(':') {
+        Some((head, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            head
+        }
+        _ => origin,
+    }
 }
 
 /// 拡張 CONNECT を読む。
@@ -524,6 +567,33 @@ fn render_status(status: u16, destination: &mut [u8; 3]) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn matches_origins_exactly_and_ports_only_when_unlisted() {
+        let with = |origin: Option<&str>| super::ConnectRequest {
+            origin: origin.map(str::to_owned),
+            ..super::ConnectRequest::default()
+        };
+        let allowed = ["https://example.com", "http://localhost:3000", "http://[::1]"];
+        for (origin, expected) in [
+            (Some("https://example.com"), true),
+            (Some("https://example.com:8443"), true),
+            (Some("http://localhost:3000"), true),
+            (Some("http://localhost:3001"), false),
+            (Some("http://localhost"), false),
+            (Some("http://[::1]:5173"), true),
+            // 前方一致・後方一致で書いたときに通ってしまう形。
+            (Some("https://example.com.evil.com"), false),
+            (Some("https://evil.example.com"), false),
+            (Some("http://example.com"), false),
+            (Some("https://example.com:"), false),
+            (Some("https://example.com:80x"), false),
+            (Some("null"), false),
+            (None, false),
+        ] {
+            assert_eq!(with(origin).matches_origin(&allowed), expected, "{origin:?}");
+        }
+    }
+
     use super::*;
     use crate::application::use_cases::open_sessions::{SessionRequest, write_connect_frame};
 

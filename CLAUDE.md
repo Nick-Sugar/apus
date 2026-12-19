@@ -617,6 +617,8 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
 
 **例は前方一致で書かない。** 写して `"https://example.com"` に差し替えた瞬間、
 `https://example.com.evil.com` が通る。ポートが可変なら外してから完全一致で比べる。
+照合は `ConnectRequest::matches_origin` に置いてある (#17)。例も見本もこれを使い、
+自前の比較を書かない。
 
 ## quinn を使うときの落とし穴
 

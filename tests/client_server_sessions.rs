@@ -1218,6 +1218,35 @@ async fn ends_a_held_stream_when_the_peer_closes_the_session() {
     drop(send);
 }
 
+#[tokio::test]
+async fn ends_a_held_stream_when_this_side_closes_the_session() {
+    // draft-ietf-webtrans-http3-17 §6: 終了カプセルを「送った」時点でもセッションは
+    // 終わり、配下のストリームを畳む (#20)。相手の FIN を待つ形だと、相手の応用が
+    // ストリームを握ったまま触らない限り、こちらの読み取りが返らない。
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let (mut send, mut receive) = client_session.open_bi().await.expect("can open");
+    send.write_all(b"x").await.expect("can write");
+    let _held = tokio::time::timeout(DEADLINE, server_session.accept_bi())
+        .await
+        .expect("the stream arrives")
+        .expect("can accept");
+
+    let reading = async {
+        let mut rest = [0u8; 16];
+        receive.read(&mut rest).await
+    };
+    let closing = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client_session.close(0, "bye").await.expect("can close");
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(TEARDOWN_DEADLINE, async { tokio::join!(reading, closing) })
+            .await
+            .expect("the read must not wait for the peer once this side has closed");
+    assert!(matches!(outcome, Err(apus::Error::Closed)), "{outcome:?}");
+}
+
 /// アプリケーションプロトコルを提示してクライアントからセッションを開く。
 async fn open_session_offering(pair: &Pair, protocols: &[&str]) -> apus::Result<Session> {
     let authority = format!("localhost:{}", pair.address.port());

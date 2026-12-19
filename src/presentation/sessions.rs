@@ -166,6 +166,15 @@ pub(crate) struct SessionCore {
     wake: Notify,
     /// 違反を見つけた。見張り役が CONNECT ストリームを畳む。
     aborted: AtomicBool,
+    /// セッションが終わったら埋まる。配下のストリームが見る終わりの印。
+    ///
+    /// **相手からの終了 (`Session::closed`) と分けてある。** draft-ietf-webtrans-http3-17
+    /// §6 は終了カプセルを「送った」時点でもセッションの終わりとし、配下の
+    /// ストリームを `WT_SESSION_GONE` で畳むよう求める (MUST)。相手の FIN だけを
+    /// 待つと、相手の応用がストリームを握ったまま触らない限りこちらの `read` が
+    /// 返らない (#20)。`closed` を自分で埋めると `wait_closed` が自分の終了情報を
+    /// 返してしまうので、印を別に持つ。
+    ended: watch::Sender<Option<CloseInfo>>,
 }
 
 /// 読み切らずに手放したストリームについて、相手が送っていたかもしれない量の上限。
@@ -265,6 +274,17 @@ impl SessionCore {
         }
     }
 
+    /// セッションの終わりを配下のストリームへ知らせる。2 度目以降は何もしない。
+    fn record_ended(&self, info: CloseInfo) {
+        self.ended.send_if_modified(|slot| {
+            let first = slot.is_none();
+            if first {
+                *slot = Some(info);
+            }
+            first
+        });
+    }
+
     /// 違反を見つけた。見張り役に畳ませる。
     fn request_abort(&self) {
         self.aborted.store(true, Ordering::Relaxed);
@@ -303,6 +323,7 @@ impl Session {
             credit: Notify::new(),
             wake: Notify::new(),
             aborted: AtomicBool::new(false),
+            ended: watch::Sender::new(None),
         });
         let (sender, closed) = watch::channel(None);
         let (drain_sender, draining) = watch::channel(false);
@@ -451,7 +472,7 @@ impl Session {
 
     /// セッションの本数の枠を 1 本取る。尽きていれば相手が広げるまで待つ。
     async fn wait_for_stream_credit(&self, direction: StreamDirection) -> Result<()> {
-        let mut closed = self.closed.clone();
+        let mut closed = self.core.ended.subscribe();
         loop {
             // 確かめる前に待ちを作る。後に作ると、確かめた直後に届いた更新を取り逃す。
             let widened = self.core.wait_for_credit();
@@ -468,7 +489,7 @@ impl Session {
 
     /// quinn の送信側を、このセッションのストリームとして包む。
     fn wrap_send(&self, send: quinn::SendStream) -> SendStream {
-        SendStream::new(send, self.closed.clone(), Arc::downgrade(&self.core))
+        SendStream::new(send, self.core.ended.subscribe(), Arc::downgrade(&self.core))
     }
 
     /// quinn の受信側を、このセッションのストリームとして包む。
@@ -477,7 +498,12 @@ impl Session {
         receive: quinn::RecvStream,
         opened_by_peer: Option<StreamDirection>,
     ) -> RecvStream {
-        RecvStream::new(receive, self.closed.clone(), Arc::downgrade(&self.core), opened_by_peer)
+        RecvStream::new(
+            receive,
+            self.core.ended.subscribe(),
+            Arc::downgrade(&self.core),
+            opened_by_peer,
+        )
     }
 
     /// 見出し (信号値とセッション ID) を書く。
@@ -567,6 +593,8 @@ impl Session {
             return Err(error);
         }
         self.core.lock_state().finish();
+        // 送った時点でセッションは終わり (§6)。配下のストリームを畳ませる。
+        self.core.record_ended(CloseInfo::new(code, reason));
         // 受信キューも畳む。閉じたセッションで待ち続ける読み手を残さない。
         // 相手から閉じられたときと同じ扱いにする。片方だけ畳むと、自分で
         // 閉じた側にだけタスクが残る。
@@ -580,6 +608,7 @@ impl Session {
     /// 起きないままになる。台帳からも外して畳み切る。
     fn abandon(&self) {
         self.core.lock_state().record_aborted();
+        self.core.record_ended(CloseInfo::default());
         crate::presentation::connections::unregister_session(&self.connection, self.id);
     }
 
@@ -786,6 +815,7 @@ async fn watch_connect_stream(
     // `is_ready` が終わったセッションを「まだ使える」と言わないようにする。
     // 打ち切ったときは `Failed` に倒してあり、ここでは上書きされない。
     core.lock_state().record_close_received(info);
+    core.record_ended(info);
     let _ = closed.send(Some(info));
     crate::presentation::connections::unregister_session(&connection, session_id);
 }

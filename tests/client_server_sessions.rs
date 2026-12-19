@@ -266,6 +266,70 @@ async fn opens_a_unidirectional_stream_in_both_directions() {
     assert_eq!(body, b"server says");
 }
 
+#[tokio::test]
+async fn echoes_through_tokio_io_across_the_session_window() {
+    // #19。`AsyncRead` / `AsyncWrite` で `tokio::io::copy` が使えること。転送量は
+    // セッションの窓 (`LOCAL_FLOW_LIMITS.max_data`、5 MB) を超えるので、poll 型の
+    // 書き込みが `WT_MAX_DATA` を待って再開できなければここで止まる。
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const LEN: usize = 8 * 1024 * 1024;
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+
+    let echo = async {
+        let (mut send, mut receive) = server_session.accept_bi().await.expect("can accept");
+        tokio::io::copy(&mut receive, &mut send).await.expect("can copy");
+        send.shutdown().await.expect("can finish");
+    };
+    let exchange = async {
+        let (mut send, mut receive) = client_session.open_bi().await.expect("can open");
+        let writing = async {
+            // 同名の固有メソッドがあるので、トレイトの側を明示して呼ぶ。
+            AsyncWriteExt::write_all(&mut send, &vec![0x5au8; LEN]).await.expect("can write");
+            send.shutdown().await.expect("can finish");
+        };
+        let mut body = Vec::new();
+        let reading = AsyncReadExt::read_to_end(&mut receive, &mut body);
+        let ((), read) = tokio::join!(writing, reading);
+        read.expect("can read");
+        body
+    };
+    let ((), body) = tokio::time::timeout(BULK_DEADLINE, async { tokio::join!(echo, exchange) })
+        .await
+        .expect("transfer finishes");
+    assert_eq!(body.len(), LEN);
+    assert!(body.iter().all(|&byte| byte == 0x5a));
+}
+
+#[tokio::test]
+async fn ends_a_pending_tokio_read_when_the_peer_closes_the_session() {
+    // poll 型の読み取りも、相手がセッションを閉じたら返ること (`ends_a_held_stream_*`
+    // の poll 版)。返らなければ、`copy` の類が去ったセッションで永久に待つ。
+    use tokio::io::AsyncReadExt;
+    let pair = Pair::start();
+    let (client_session, server_session) = establish(&pair).await;
+    let (mut send, _client_receive) = client_session.open_bi().await.expect("can open");
+    send.write_all(b"x").await.expect("can write");
+    let (_server_send, mut receive) = tokio::time::timeout(DEADLINE, server_session.accept_bi())
+        .await
+        .expect("the stream arrives")
+        .expect("can accept");
+    let mut buffer = [0u8; 16];
+    let first = AsyncReadExt::read(&mut receive, &mut buffer).await.expect("reads the byte");
+    assert_eq!(first, 1);
+
+    let reading = AsyncReadExt::read(&mut receive, &mut buffer);
+    let closing = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client_session.close(0, "bye").await.expect("can close");
+    };
+    let (read, ()) = tokio::time::timeout(TEARDOWN_DEADLINE, async { tokio::join!(reading, closing) })
+        .await
+        .expect("the read must not wait forever once the session is gone");
+    assert!(read.is_err(), "a stream of a closed session must not yield data: {read:?}");
+    drop(send);
+}
+
 /// フロー制御を跨ぐ転送に使うストリーム数。
 const BULK_STREAM_COUNT: usize = 4;
 
@@ -1226,3 +1290,4 @@ async fn fails_to_open_when_the_server_ignores_the_offer() {
         "got {client_session:?}"
     );
 }
+

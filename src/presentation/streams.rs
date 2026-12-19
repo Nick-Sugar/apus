@@ -31,6 +31,19 @@
 //! 窓で止まるのと同じ扱い ([`SendStream::write_all`])。フロー制御が無効なら
 //! (ブラウザ相手がそう) 何も数えない。
 //!
+//! # tokio の `AsyncRead` / `AsyncWrite`
+//!
+//! どちらのストリームも実装している (#19)。`tokio::io::copy` や
+//! `tokio_util::codec::Framed` にそのまま渡せる。上の 2 つ (セッションの終わりと
+//! フロー制御) は poll 型でも同じように効く。エラーは [`std::io::Error`] に包んで
+//! 返し、中身は [`Error`] なので `get_ref` から `downcast_ref` で取り出せる
+//! (相手のリセット・受信打ち切りは [`std::io::ErrorKind::ConnectionReset`]、
+//! セッションの終わりは [`std::io::ErrorKind::NotConnected`])。
+//!
+//! `write_all`・`read`・`read_exact`・`read_to_end` は同名の固有メソッドが先に
+//! 選ばれる。`AsyncWriteExt` などの側を呼ぶなら `AsyncReadExt::read(&mut stream, ..)`
+//! のようにトレイト名で呼ぶこと。
+//!
 //! [`application_codes`]: crate::domain::values::application_codes
 
 use crate::domain::entities::sessions::CloseInfo;
@@ -40,7 +53,12 @@ use crate::domain::values::application_codes::{
 };
 use crate::domain::values::stream_ids::StreamDirection;
 use crate::presentation::sessions::SessionCore;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Weak;
+use std::task::{Context, Poll, ready};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 /// セッションの終わりを知らせる口。終了情報が入るか、送り口が落ちたら終わり。
@@ -53,6 +71,13 @@ pub struct SendStream {
     session: SessionWatch,
     /// フロー制御の勘定。ストリームがセッションを生かし続けないよう弱参照で持つ。
     core: Weak<SessionCore>,
+    /// poll 型の書き込みで取ったまま、まだ書いていない枠。`poll_write` が
+    /// `Pending` で返るたびに取り直すと、書かない枠を取り続けて相手の窓を食う。
+    reserved: usize,
+    /// poll 型で待っているセッションの終わり。
+    ended: Option<Waiting>,
+    /// poll 型で待っている枠の広がり。
+    credit: Option<Waiting>,
 }
 
 impl SendStream {
@@ -62,7 +87,36 @@ impl SendStream {
         session: SessionWatch,
         core: Weak<SessionCore>,
     ) -> Self {
-        Self { inner, session, core }
+        Self { inner, session, core, reserved: 0, ended: None, credit: None }
+    }
+
+    /// poll 型の書き込みに使う枠を、最大 `wanted` バイトぶん用意する。
+    ///
+    /// 確かめる前に待ちを登録する理由は [`SendStream::write_all`] の側と同じ —
+    /// 後に登録すると、確かめた直後に届いた更新を取り逃す。
+    fn poll_credit(&mut self, cx: &mut Context<'_>, wanted: usize) -> Poll<usize> {
+        let Some(core) = self.core.upgrade() else {
+            return Poll::Ready(wanted);
+        };
+        loop {
+            if self.reserved > 0 {
+                return Poll::Ready(self.reserved.min(wanted));
+            }
+            if let Some(waiting) = &mut self.credit {
+                ready!(waiting.poll(cx));
+                self.credit = None;
+            }
+            let notified = std::sync::Arc::clone(&core);
+            let mut waiting = Waiting::new(async move { notified.wait_for_credit().await });
+            if waiting.poll(cx).is_ready() {
+                continue;
+            }
+            self.reserved = core.reserve_data(wanted);
+            if self.reserved == 0 {
+                self.credit = Some(waiting);
+                return Poll::Pending;
+            }
+        }
     }
 
     /// すべて書き込む。
@@ -169,6 +223,8 @@ pub struct RecvStream {
     session: SessionWatch,
     /// フロー制御の勘定。弱参照なのは [`SendStream`] と同じ理由。
     core: Weak<SessionCore>,
+    /// poll 型で待っているセッションの終わり。
+    ended: Option<Waiting>,
     /// 相手が開いたストリームなら、その方向。手放したときに本数の枠を戻す。
     opened_by_peer: Option<StreamDirection>,
     /// 終端 (FIN) まで読んだか。読み切らずに手放したら、窓を見積もりで戻す。
@@ -185,7 +241,7 @@ impl RecvStream {
         core: Weak<SessionCore>,
         opened_by_peer: Option<StreamDirection>,
     ) -> Self {
-        Self { inner, session, core, opened_by_peer, finished: false }
+        Self { inner, session, core, ended: None, opened_by_peer, finished: false }
     }
 
     /// 読んだ本体を数える。通知した上限を超えていたらセッションを畳む
@@ -272,6 +328,112 @@ impl RecvStream {
     pub fn to_id(&self) -> u64 {
         self.inner.id().into()
     }
+}
+
+impl AsyncWrite for SendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if poll_session_end(&mut this.ended, &this.session, cx).is_ready() {
+            let _ = this.inner.reset(session_gone());
+            return Poll::Ready(Err(to_io_error(Error::Closed)));
+        }
+        let allowed = ready!(this.poll_credit(cx, data.len()));
+        let written = ready!(Pin::new(&mut this.inner).poll_write(cx, &data[..allowed]))
+            .map_err(|error| to_io_error(translate_write_error(error)))?;
+        this.reserved = this.reserved.saturating_sub(written);
+        Poll::Ready(Ok(written))
+    }
+
+    /// quinn は書いた時点で送信に回すので、溜めているものは無い。
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    /// [`SendStream::finish`] と同じ。届くのを待たない。
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.get_mut().finish().map_err(to_io_error))
+    }
+}
+
+impl AsyncRead for RecvStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if poll_session_end(&mut this.ended, &this.session, cx).is_ready() {
+            let _ = this.inner.stop(session_gone());
+            return Poll::Ready(Err(to_io_error(Error::Closed)));
+        }
+        let before = buf.filled().len();
+        let had_room = buf.remaining() > 0;
+        ready!(this.inner.poll_read_buf(cx, buf))
+            .map_err(|error| to_io_error(translate_read_error(error)))?;
+        let len = buf.filled().len() - before;
+        // 空きがあるのに 1 バイトも入らなかったのは終端 (quinn の約束)。
+        if len == 0 && had_room {
+            this.finished = true;
+        }
+        this.record_received(len).map_err(to_io_error)?;
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// poll 型の読み書きが持ち越す待ち。async 版が `select!` のたびに作るものを、
+/// poll の間で握っておくために箱に入れる。
+struct Waiting(Pin<Box<dyn Future<Output = ()> + Send + Sync>>);
+
+impl Waiting {
+    fn new(future: impl Future<Output = ()> + Send + Sync + 'static) -> Self {
+        Self(Box::pin(future))
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+impl std::fmt::Debug for Waiting {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Waiting")
+    }
+}
+
+/// セッションが終わっていれば `Ready`。まだなら終わりを待つ登録をして `Pending`。
+///
+/// 終わったかを先に同期で確かめる。終わった後は箱の中の待ちを 2 度と poll しない
+/// (完了した async ブロックを poll すると panic する)。
+fn poll_session_end(
+    slot: &mut Option<Waiting>,
+    session: &SessionWatch,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    if has_session_ended(session) {
+        return Poll::Ready(());
+    }
+    let waiting = slot.get_or_insert_with(|| {
+        let mut session = session.clone();
+        Waiting::new(async move { wait_session_end(&mut session).await })
+    });
+    waiting.poll(cx)
+}
+
+/// tokio の読み書きの約束に合わせて [`io::Error`] へ包む。中身は [`Error`] のまま。
+fn to_io_error(error: Error) -> io::Error {
+    let kind = match error {
+        Error::Application(_) => io::ErrorKind::ConnectionReset,
+        Error::Closed => io::ErrorKind::NotConnected,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
 }
 
 impl Drop for SendStream {

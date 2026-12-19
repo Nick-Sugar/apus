@@ -34,7 +34,7 @@ bytes = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 # 結合テストに使う自己署名証明書を作る。見本のサーバは `sample/server/` の別 crate。
 rcgen = "0.14"
 

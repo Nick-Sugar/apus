@@ -254,10 +254,9 @@ async fn opens_a_unidirectional_stream_in_both_directions() {
     let (_, body) = tokio::join!(from_client, at_server);
     assert_eq!(body, b"client says");
 
+    // 逆向きは近道 (`send_uni`) で送る。3 手で送るのと同じものが届くこと。
     let from_server = async {
-        let mut send = server_session.open_uni().await.expect("can open");
-        send.write_all(b"server says").await.expect("can write");
-        send.finish().expect("can finish");
+        server_session.send_uni(b"server says").await.expect("can send");
     };
     let at_client = async {
         let mut receive = client_session.accept_uni().await.expect("can accept");

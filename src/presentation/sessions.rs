@@ -437,6 +437,18 @@ impl Session {
         Ok(self.wrap_send(send))
     }
 
+    /// 単方向ストリームを 1 本開き、`payload` を書き切って終える。
+    ///
+    /// [`Session::open_uni`]、[`SendStream::write_all`]、[`SendStream::finish`] を
+    /// 続けて呼ぶのと同じ。メッセージ 1 つをストリーム 1 本に載せる形 (FIN が区切りに
+    /// なるので長さの前置が要らない) の近道。どれも背圧で待ちうるので、期限が要るなら
+    /// 呼び出し側で `tokio::time::timeout` を掛けること。
+    pub async fn send_uni(&self, payload: &[u8]) -> Result<()> {
+        let mut send = self.open_uni().await?;
+        send.write_all(payload).await?;
+        send.finish()
+    }
+
     /// セッションの本数の枠を 1 本取る。尽きていれば相手が広げるまで待つ。
     async fn wait_for_stream_credit(&self, direction: StreamDirection) -> Result<()> {
         let mut closed = self.closed.clone();

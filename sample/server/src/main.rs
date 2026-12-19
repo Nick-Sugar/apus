@@ -367,12 +367,7 @@ async fn reply_on_a_new_stream(session: Arc<Session>, mut receive: RecvStream) {
 
 /// 単方向ストリームを 1 本開いて書き切る。[`WRITE_DEADLINE`] を過ぎたら諦める。
 async fn write_on_a_new_stream(session: &Session, body: &[u8]) -> bool {
-    let write = async {
-        let mut send = session.open_uni().await?;
-        send.write_all(body).await?;
-        send.finish()
-    };
-    matches!(tokio::time::timeout(WRITE_DEADLINE, write).await, Ok(Ok(())))
+    matches!(tokio::time::timeout(WRITE_DEADLINE, session.send_uni(body)).await, Ok(Ok(())))
 }
 
 /// チャットの 1 セッション。単方向ストリーム 1 本に発言 1 つを載せて受け取り、部屋へ流す。

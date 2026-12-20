@@ -8,13 +8,9 @@
 # 決めた以上は手で `npm audit` を回すこと)。理由は `README.md` にある。
 name: audit
 
+# **GitHub では手動でしか回さない。** 私的リポジトリの実行時間を使い切らないよう、
+# 普段は `docker/ci.sh` を DinD の `dev` で回す。ここは同じ手順の控え。
 on:
-  push:
-    branches: [master]
-  pull_request:
-  schedule:
-    # 毎週月曜 03:00 UTC。
-    - cron: "0 3 * * 1"
   workflow_dispatch:
 
 permissions:

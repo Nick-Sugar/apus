@@ -11,15 +11,9 @@
 # `cargo +nightly fuzz run <target> <file>` で手元で再現できる。
 name: fuzz
 
+# **GitHub では手動でしか回さない。** 私的リポジトリの実行時間を使い切らないよう、
+# 普段は `docker/ci.sh` を DinD の `dev` で回す。ここは同じ手順の控え。
 on:
-  schedule:
-    # 毎週月曜 04:00 UTC (audit の 1 時間後)。
-    - cron: "0 4 * * 1"
-  pull_request:
-    paths:
-      - "src/infrastructure/codecs/**"
-      - "fuzz/**"
-      - ".github/workflows/fuzz.yml"
   workflow_dispatch:
 
 permissions:

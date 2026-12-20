@@ -70,9 +70,9 @@ Fields、拡張 CONNECT) は、決め打ちの例だけでは足りない。2 �
   panic しない」「読めたら 1 つ以上進む」「符号化して戻せば元に戻る」。
   `cargo test` に入るので CI で毎回回る。
 - **fuzz (cargo-fuzz、nightly)。** `fuzz/` の別 crate。同じ関数を、カバレッジを
-  頼りに入力を育てながら長く回す。`fuzz.yml` が週次で 1 ターゲット 10 分、
-  復号器を触った PR で 1 分。手元では
-  `cargo +nightly fuzz run qpack -- -max_total_time=60` (Linux か macOS)。
+  頼りに入力を育てながら長く回す。`docker/ci.sh` が 1 ターゲット 30 秒、
+  長く回すなら DinD の `dev` で
+  `cargo +nightly fuzz run qpack -- -max_total_time=600`。
 
 **復号器を足したら両方に足す。** 往復の性質は「符号化器が書けるものは復号器が
 読める」ことしか言わない。両方が同じ誤解をしていれば通るので、仕様との照合は
@@ -83,7 +83,7 @@ Fields、拡張 CONNECT) は、決め打ちの例だけでは足りない。2 �
 結合テストの相手は apus 自身か手書きの quinn で、どちらも本クレートと同じ読み方を
 写しうる。`interop/` は HTTP/3 から上を独立に書いた **wtransport** と両方向で繋ぐ。
 双方向・単方向ストリーム、データグラム、終了カプセルの符号と理由を見る。
-`interop.yml` が PR・master・週次で回す。
+`docker/ci.sh` が回す。
 
 - **別 crate にしてある。** wtransport は Rust 1.88 以上で、本体の最低版 (1.87) より
   新しいので dev-dependency にできない。fuzz と同じく空の `[workspace]` で外す。
@@ -104,8 +104,10 @@ cd bench && cargo run --release -- 3
 ```
 
 `BENCH_SIDE=apus` で片方だけ、`BENCH_WORKLOAD=small` (`bulk`・`datagram`) で 1 つの
-負荷だけにできる。`dev` には perf が入る (`apt-get install linux-perf`) ので
-`perf record -g` でその側だけ取れる。
+負荷だけにできる。CPU の使い道を分けて見るなら `sh bench/scripts/profile.sh small`。
+user と sys を両側で並べ、apus 側の user を暗号・錠・quinn-proto・apus などに束ねる。
+`dev` は perf_event_paranoid=2 でカーネルの標本が取れないので、システムコールの
+重さは sys で見る。
 
 2026-12 時点 (ループバック、24 コア):
 
@@ -120,6 +122,31 @@ cd bench && cargo run --release -- 3
 分けて読む) が約 6%、セッションの終わりの見張りが約 3%、見出しの書き込みと
 枠の予約が約 2% ずつ。プロファイルの最大は quinn の接続状態の錠の取り合いで、
 こちらが quinn を 1 回多く呼ぶたびに効く。
+
+### 1 接続は 1 コアで頭打ち。quinn の作りで、apus からは動かせない
+
+quinn 0.11 (`quinn/src/connection.rs` の `ConnectionDriver::poll`) は、接続ごとに
+駆動タスクを 1 つ持ち、**接続状態の錠を握ったまま**受信の復号 (`handle_event`)、
+送信の組み立てと暗号化 (`poll_transmit`)、ソケットへの送信 (`try_send`、
+`sendmsg`) まで済ませる。応用のタスクは別のコアで動けるが、読み書きのたびに
+同じ錠を取るので、プロファイルの錠の取り合いはここで起きる。仕様の制約ではない
+(RFC 9000 はスレッドを決めない) — パケット番号・輻輳窓・ACK の表を共有する以上、
+分けると錠の費用が処理と同じ桁になり、送る順序が崩れると相手が損失と誤判定する
+(RFC 9002 の 3 パケット閾値)。
+
+2026-12 の `profile.sh` (ループバック、両端が同じプロセス):
+
+| 負荷 | sys / 全体 | 暗号 / user | 錠 / user | apus / user |
+|------|-----------|-------------|-----------|-------------|
+| bulk | 約 48% | 約 16% | 約 7% | 約 1% |
+| small | 約 50% | 約 4% | 約 13% | 約 7% |
+
+- **暗号を別コアへ出しても bulk で最大 8% 程度。** 重いのはカーネルの UDP の道
+  (sys)。quinn は GSO を既に使っている。
+- 上流も把握している: quinn-rs/quinn #730 (送信を接続から直接)、#914 (駆動役間の
+  受け渡し)、#1576 (エンドポイント内の水平分割)。**どれも quinn の層の仕事。**
+  apus で真似る (QUIC を自前で書く、quinn を fork する) のは責務の境界を越える。
+- 伸ばすなら接続を分ける。apus 側で効くのは quinn を呼ぶ回数を減らすことだけ。
 
 試して効かなかったもの (繰り返さない):
 
@@ -789,13 +816,23 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
 **CI/CD で見るのは本クレートの試験・ビルド・公開だけ。** `.github/workflows` に
 5 つあり、役割が分かれているので、どれか 1 つでは足りない。
 
+**普段は DinD で回す。GitHub では手動でしか動かない。** 私的リポジトリの実行時間を
+使い切らないよう、ci・audit・fuzz・interop の起動は `workflow_dispatch` だけにした。
+同じ手順を `docker/ci.sh` が 1 本で回す (fuzz は 1 ターゲット `FUZZ_SECONDS` 秒、
+既定 30、0 で飛ばす)。**push の前に通すこと** — GitHub はもう勝手に止めてくれない。
+`release.yml` だけは tag で動く (公開の直前に必ず回すため)。
+
+```bash
+docker compose -f docker/compose.yml exec dev sh docker/ci.sh
+```
+
 | workflow | 回すもの | いつ |
 |----------|----------|------|
-| `ci.yml` | `cargo clippy -D warnings`、`cargo test --all-targets`、`cargo test --doc`、`cargo doc` (`-D warnings`)、release ビルド、`cargo package --no-verify` | push (master) と PR |
-| `audit.yml` | `cargo audit --deny warnings` | push (master)、PR、毎週月曜 |
+| `ci.yml` | `cargo clippy -D warnings`、`cargo test --all-targets`、`cargo test --doc`、`cargo doc` (`-D warnings`)、release ビルド、`cargo package --no-verify` | 手動 (`ci.sh`) |
+| `audit.yml` | `cargo audit --deny warnings` | 手動 (`ci.sh`) |
 | `release.yml` | 版の照合、`cargo test`、`cargo publish` | `v*` の tag |
-| `fuzz.yml` | `cargo fuzz run` (5 ターゲット、nightly) | 毎週月曜、復号器か `fuzz/` を触った PR |
-| `interop.yml` | `interop/` の clippy と wtransport との相互接続テスト | push (master)、PR、毎週月曜 |
+| `fuzz.yml` | `cargo fuzz run` (5 ターゲット、nightly) | 手動 (`ci.sh` は短く回す) |
+| `interop.yml` | `interop/` の clippy と wtransport との相互接続テスト | 手動 (`ci.sh`) |
 
 - **`ci.yml` が無いと、仕様違反を固定した結合テストが 1 度も回らない。** 実際に
   無かった。回らないテストは防波堤にならない。
@@ -817,8 +854,8 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
     固定したら `toolchain: stable` を明示すること。省くと何も入らない。
   - **固定と自動更新は対で使う。** 固定したまま放置すると、今度は上流が直した
     脆弱性が来なくなる。`.github/dependabot.yml` が週次で更新の PR を上げる。
-- **依存を更新していなくても勧告は後から出る。** `audit.yml` を週次で回すのは
-  そのため。push だけだと、動きの止まった時期にちょうど気づけない。
+- **依存を更新していなくても勧告は後から出る。** GitHub の週次を止めたので、
+  **手を入れない時期も `ci.sh` (audit を含む) をときどき回すこと。**
 - **dependabot に入れるのは github-actions だけ。** cargo を入れないのは
   `Cargo.lock` を追跡していないため — `audit.yml` が毎回その場で解決するので、
   勧告が出れば版を上げる PR を待たずに最新の互換版が選ばれる。npm と nuget を
@@ -844,7 +881,7 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
 ## よく使うコマンド
 
 **検証と開発は DinD の中で回す。** `docker/compose.yml` の `dev` が作業場所で、
-Rust の stable・nightly・cargo-fuzz と docker CLI を持つ。docker CLI は隣の `dind`
+Rust の stable・nightly・cargo-fuzz・cargo-audit・perf と docker CLI を持つ。docker CLI は隣の `dind`
 (入れ子のデーモン) を指すので、検証で立てるコンテナはホストのデーモンに載らない。
 ビルド成果物は名前付きボリューム (`/cache/target`) に置き、Windows 側の `target/`
 と混ぜない。Windows では動かない fuzz もここで回る。

@@ -9,13 +9,9 @@
 # その時点の最新の互換版が選ばれる)。
 name: interop
 
+# **GitHub では手動でしか回さない。** 私的リポジトリの実行時間を使い切らないよう、
+# 普段は `docker/ci.sh` を DinD の `dev` で回す。ここは同じ手順の控え。
 on:
-  push:
-    branches: [master]
-  pull_request:
-  schedule:
-    # 毎週月曜 05:00 UTC (fuzz の 1 時間後)。
-    - cron: "0 5 * * 1"
   workflow_dispatch:
 
 permissions:

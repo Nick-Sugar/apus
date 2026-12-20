@@ -9,10 +9,9 @@
 # 公開だけに絞ってある。見本を回すのは手作業 (`sample/README.md`)。
 name: ci
 
+# **GitHub では手動でしか回さない。** 私的リポジトリの実行時間を使い切らないよう、
+# 普段は `docker/ci.sh` を DinD の `dev` で回す。ここは同じ手順の控え。
 on:
-  push:
-    branches: [master]
-  pull_request:
   workflow_dispatch:
 
 # 読むだけで足りる。書き込みを与えると、fork からの PR で走らせる余地ができる。

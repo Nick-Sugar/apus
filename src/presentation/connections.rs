@@ -15,7 +15,7 @@ use crate::application::use_cases::open_sessions::{
     PeerCapabilities, SessionRequest, begin_session, encode_connect_frame,
     verify_selected_protocol,
 };
-use crate::domain::errors::{Error, Http3ErrorCode, Result};
+use crate::domain::errors::{CodecError, Error, Http3ErrorCode, Result};
 use crate::domain::values::session_ids::SessionId;
 use crate::domain::values::stream_ids::StreamId;
 use crate::infrastructure::http3::connect_requests::{
@@ -565,6 +565,7 @@ impl WebTransportConnection {
                 if let Error::Http3(code @ Http3ErrorCode::FrameUnexpected) = error {
                     close_connection(self.peek_quinn(), code);
                 }
+                self.settle_qpack_failure(&error, &mut send, &mut receive);
                 return Err(error);
             }
         };
@@ -793,6 +794,35 @@ impl WebTransportConnection {
         identifier >= self.inner.refuse_from.load(Ordering::Relaxed)
     }
 
+    /// フィールドセクションを解けなかったとき、RFC 9204 の定める単位で畳む。
+    /// QPACK の失敗でなければ何もせず `false`。
+    ///
+    /// - **参照の誤りは接続ごと** (§2.2.3、§3.1、§4.5.1.1 の MUST)。存在しない
+    ///   静的索引も、容量 0 なのに来た動的テーブルの参照も、相手の符号化器が
+    ///   壊れている印。
+    /// - **解けなかっただけならそのストリームだけ** (§7.4)。応答は書かない —
+    ///   読めていない要求に状態コードで答えると、何を断ったのかが曖昧になる。
+    ///
+    /// 名前・値の形の誤りは HTTP のメッセージの誤り (`H3_MESSAGE_ERROR`) で、
+    /// こちらでは扱わない。呼び出し側が 400 で断る。
+    fn settle_qpack_failure(
+        &self,
+        error: &Error,
+        send: &mut quinn::SendStream,
+        receive: &mut quinn::RecvStream,
+    ) -> bool {
+        match error {
+            Error::Codec(CodecError::QpackInvalidReference) => {
+                close_connection(self.peek_quinn(), Http3ErrorCode::QpackDecompressionFailed);
+            }
+            Error::Codec(CodecError::QpackDecompression) => {
+                abort_connect_stream(send, receive, Http3ErrorCode::QpackDecompressionFailed);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// 要求を読み、WebTransport の拡張 CONNECT か確かめる。
     ///
     /// **読めない要求はそのストリームだけ断り、[`None`] を返す。** 接続ごと落とすと、
@@ -803,9 +833,14 @@ impl WebTransportConnection {
         mut send: quinn::SendStream,
         mut receive: quinn::RecvStream,
     ) -> Option<(ConnectRequest, quinn::SendStream, quinn::RecvStream)> {
-        let Ok(request) = read_web_transport_request(&mut receive).await else {
-            let _ = refuse_stream(&mut send, BAD_REQUEST_STATUS).await;
-            return None;
+        let request = match read_web_transport_request(&mut receive).await {
+            Ok(request) => request,
+            Err(error) => {
+                if !self.settle_qpack_failure(&error, &mut send, &mut receive) {
+                    let _ = refuse_stream(&mut send, BAD_REQUEST_STATUS).await;
+                }
+                return None;
+            }
         };
         Some((request, send, receive))
     }

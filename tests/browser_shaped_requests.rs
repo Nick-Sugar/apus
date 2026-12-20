@@ -97,11 +97,20 @@ const ORIGIN_STATIC_INDEX: u64 = 90;
 /// 受け付けない要求を流すときのエラーコード (RFC 9114 §8.1)。
 const H3_REQUEST_REJECTED: u64 = 0x010b;
 
-/// 本クレートが名前を知らない静的テーブル索引。
+/// QPACK デコーダストリームの型 (RFC 9204 §4.2)。
+const STREAM_QPACK_DECODER: u64 = 0x03;
+
+/// フィールドセクションを解けなかった (RFC 9204 §6)。
+const QPACK_DECOMPRESSION_FAILED: u64 = 0x0200;
+
+/// デコーダストリームの命令を解釈できなかった (RFC 9204 §6)。
+const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
+
+/// 本クレートが符号化には使わない静的テーブル索引 (`user-agent`)。
 ///
-/// 表は全 99 件を持たない。知らない索引は誤りではなく、読み飛ばす対象。
-/// 弾くと、この種の項目を索引で送るブラウザが 1 つも通らなくなる。
-const UNKNOWN_STATIC_INDEX: u64 = 95;
+/// 受け手は Appendix A の全 99 件を読めなければならない。使わない項目でも
+/// 名前を引いて通常フィールドとして扱う。
+const UNUSED_STATIC_INDEX: u64 = 95;
 
 /// 可変長整数を書く (RFC 9000 §16)。
 fn write_var_int(destination: &mut Vec<u8>, value: u64) {
@@ -172,8 +181,8 @@ fn build_browser_field_section(authority: &str, path: &str) -> Vec<u8> {
     write_prefixed_integer(&mut block, 0b0101_0000, 4, ORIGIN_STATIC_INDEX);
     write_huffman_literal(&mut block, 0x80, 7, "https://example.com");
 
-    // 本クレートが名前を知らない索引。読み飛ばせなければならない。
-    write_prefixed_integer(&mut block, 0b1100_0000, 6, UNKNOWN_STATIC_INDEX);
+    // 本クレートが符号化に使わない索引。読めなければならない。
+    write_prefixed_integer(&mut block, 0b1100_0000, 6, UNUSED_STATIC_INDEX);
 
     // 名前も値もリテラルの、解釈しないヘッダ。
     write_huffman_literal(&mut block, 0b0010_1000, 3, "user-agent");
@@ -1361,4 +1370,186 @@ async fn resets_a_request_the_application_neither_accepts_nor_rejects() {
         matches!(outcome, Err(quinn::ReadError::Reset(code)) if code.into_inner() == H3_REQUEST_REJECTED),
         "unexpected outcome: {outcome:?}"
     );
+}
+
+/// 最初のセッションを受け入れ、その後に来る要求も読み続ける。
+///
+/// 2 本目以降の要求は `accept_session` の中で読まれるので、呼び続ける者が
+/// いないと判定まで辿り着かない。
+async fn accept_session_and_keep_listening(server: &WebTransportServer) -> Session {
+    let connection = tokio::time::timeout(DEADLINE, server.accept())
+        .await
+        .expect("a connection arrives within the deadline")
+        .expect("the endpoint is still open")
+        .expect("http/3 setup succeeds");
+    let session = tokio::time::timeout(DEADLINE, async {
+        connection.accept_session().await.expect("valid request").accept().await
+    })
+    .await
+    .expect("a request arrives within the deadline")
+    .expect("can accept");
+    let listening = connection.clone();
+    drop(tokio::spawn(async move { listening.accept_session().await }));
+    session
+}
+
+/// 確立済みの接続に、`block` を HEADERS に載せた要求を 1 本足す。
+async fn send_request_block(
+    connection: &quinn::Connection,
+    block: &[u8],
+) -> (quinn::SendStream, quinn::RecvStream) {
+    let (mut send, receive) = connection.open_bi().await.expect("can open");
+    send.write_all(&build_frame(FRAME_HEADERS, block)).await.expect("can write");
+    (send, receive)
+}
+
+#[tokio::test]
+async fn tears_the_connection_down_when_a_request_references_a_table_entry_that_cannot_exist() {
+    // RFC 9204 はどれも `QPACK_DECOMPRESSION_FAILED` の接続エラーと定める (MUST)。
+    // 容量 0 を通知しているので、相手の符号化器が壊れている印。
+    let blocks: [(&str, Vec<u8>); 4] = [
+        // §3.1: 静的テーブルは 0〜98。索引参照 `11` + 6 ビット前置 (63 + 36 = 99)。
+        ("static index 99", vec![0x00, 0x00, 0b1111_1111, 36]),
+        // §2.2.3: `1` + T=0 は動的テーブル参照。Required Insert Count 0 では範囲外。
+        ("dynamic reference", vec![0x00, 0x00, 0b1000_0000]),
+        // 同: `0001` は Base より後ろの動的テーブル参照。
+        ("post-base reference", vec![0x00, 0x00, 0b0001_0000]),
+        // §4.5.1.1: 容量 0 なら Required Insert Count は 0 しかありえない。
+        ("required insert count", vec![0x01, 0x00, 0b1100_0000 | 15]),
+    ];
+    for (label, block) in blocks {
+        let fixture = Fixture::start();
+        let authority = format!("localhost:{}", fixture.address.port());
+
+        let connecting = async {
+            let connection = fixture.connect_raw().await;
+            let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+            assert_eq!(browser.status, 200);
+            let streams = send_request_block(&browser.connection, &block).await;
+            (browser, streams)
+        };
+        let accepting = accept_session_and_keep_listening(&fixture.server);
+        let ((browser, _streams), _session) = tokio::join!(connecting, accepting);
+
+        let closed = tokio::time::timeout(DEADLINE, browser.connection.closed())
+            .await
+            .expect("the server closes the connection within the deadline");
+        assert!(
+            matches!(
+                &closed,
+                quinn::ConnectionError::ApplicationClosed(frame)
+                    if frame.error_code.into_inner() == QPACK_DECOMPRESSION_FAILED
+            ),
+            "{label} must close the connection with QPACK_DECOMPRESSION_FAILED, got {closed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resets_only_the_request_whose_field_section_cannot_be_decoded() {
+    // 解けなかっただけなら、そのストリームだけの誤り (RFC 9204 §7.4)。静的テーブル
+    // だけなら状態を共有しないので、同じ接続の他のセッションを巻き込まない。
+    let blocks: [(&str, Vec<u8>); 3] = [
+        // 名前参照 (`:authority`) + H=1、中身は 0 埋め。1 で埋まっていない詰め物
+        // (RFC 7541 §5.2)。
+        ("malformed huffman", vec![0x00, 0x00, 0b0101_0000, 0x83, 0x00, 0x00, 0x00]),
+        // 値の長さが 5 と申告されているのに 1 バイトで終わる。
+        ("truncated literal", vec![0x00, 0x00, 0b0101_0000, 0x05, b'x']),
+        // 前置整数の続きが尽きない。
+        ("overflowing integer", [&[0x00u8, 0x00, 0xff][..], &[0xff; 10]].concat()),
+    ];
+    for (label, block) in blocks {
+        let fixture = Fixture::start();
+        let authority = format!("localhost:{}", fixture.address.port());
+
+        let connecting = async {
+            let connection = fixture.connect_raw().await;
+            let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+            assert_eq!(browser.status, 200);
+            let (send, mut receive) = send_request_block(&browser.connection, &block).await;
+            let mut scratch = [0u8; 16];
+            let read = tokio::time::timeout(DEADLINE, receive.read(&mut scratch))
+                .await
+                .expect("the server answers within the deadline");
+            (browser, send, read)
+        };
+        let accepting = accept_session_and_keep_listening(&fixture.server);
+        let ((browser, _send, read), session) = tokio::join!(connecting, accepting);
+
+        assert!(
+            matches!(&read, Err(quinn::ReadError::Reset(code)) if code.into_inner() == QPACK_DECOMPRESSION_FAILED),
+            "{label} must reset the request with QPACK_DECOMPRESSION_FAILED, got {read:?}"
+        );
+        assert_eq!(browser.connection.close_reason(), None, "{label}: the connection stays open");
+        assert!(session.is_ready(), "{label}: the session already on this connection survives");
+    }
+}
+
+#[tokio::test]
+async fn tears_the_connection_down_when_the_decoder_stream_carries_what_only_a_dynamic_table_explains() {
+    // こちらは動的テーブルに何も入れず、Required Insert Count 0 でしか送らない。
+    // Section Acknowledgment (§4.4.1) と Insert Count Increment (§4.4.3) はどちらも
+    // `QPACK_DECODER_STREAM_ERROR` の接続エラー (MUST)。
+    for (label, instruction) in [("section acknowledgment", 0b1000_0000u8), ("insert count increment", 0x01)] {
+        let fixture = Fixture::start();
+        let authority = format!("localhost:{}", fixture.address.port());
+
+        let connecting = async {
+            let connection = fixture.connect_raw().await;
+            let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+            assert_eq!(browser.status, 200);
+            let mut decoder = browser.connection.open_uni().await.expect("can open");
+            let mut bytes = Vec::new();
+            write_var_int(&mut bytes, STREAM_QPACK_DECODER);
+            bytes.push(instruction);
+            decoder.write_all(&bytes).await.expect("can write");
+            (browser, decoder)
+        };
+        let accepting = accept_session(&fixture.server);
+        let ((browser, _decoder), _session) = tokio::join!(connecting, accepting);
+
+        let closed = tokio::time::timeout(DEADLINE, browser.connection.closed())
+            .await
+            .expect("the server closes the connection within the deadline");
+        assert!(
+            matches!(
+                &closed,
+                quinn::ConnectionError::ApplicationClosed(frame)
+                    if frame.error_code.into_inner() == QPACK_DECODER_STREAM_ERROR
+            ),
+            "{label} must close the connection with QPACK_DECODER_STREAM_ERROR, got {closed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn keeps_the_connection_when_the_decoder_stream_cancels_a_stream() {
+    // 弾きすぎないこと。Stream Cancellation は相手が要求を捨てれば正当に届く
+    // (§4.4.2)。ストリーム ID は 6 ビット前置整数で続きのバイトを伴い、書き込みを
+    // 分けて読み取りの切れ目をまたがせる。
+    let fixture = Fixture::start();
+    let authority = format!("localhost:{}", fixture.address.port());
+
+    let connecting = async {
+        let connection = fixture.connect_raw().await;
+        let browser = perform_browser_handshake(connection, &authority, "/echo").await;
+        assert_eq!(browser.status, 200);
+        let mut decoder = browser.connection.open_uni().await.expect("can open");
+        let mut bytes = Vec::new();
+        write_var_int(&mut bytes, STREAM_QPACK_DECODER);
+        // ストリーム 0 を取り消し、続いて 63 + 0x80 の 2 バイトで 191 を取り消す。
+        bytes.extend([0b0100_0000, 0b0111_1111]);
+        decoder.write_all(&bytes).await.expect("can write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        decoder.write_all(&[0x80]).await.expect("can write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        decoder.write_all(&[0x01]).await.expect("can write");
+        (browser, decoder)
+    };
+    let accepting = accept_session(&fixture.server);
+    let ((browser, _decoder), session) = tokio::join!(connecting, accepting);
+
+    let still_open = tokio::time::timeout(Duration::from_secs(1), browser.connection.closed()).await;
+    assert!(still_open.is_err(), "a stream cancellation must not close the connection");
+    assert!(session.is_ready(), "the session already on this connection survives");
 }

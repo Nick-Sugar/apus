@@ -52,9 +52,15 @@ pub enum Http3ErrorCode {
     ConnectError,
     /// 0x0110 HTTP/3 では処理できないため下位バージョンへ退避すべき。
     VersionFallback,
+    /// 0x0200 フィールドセクションを解けなかった (RFC 9204 §6 の
+    /// `QPACK_DECOMPRESSION_FAILED`)。
+    QpackDecompressionFailed,
     /// 0x0201 エンコーダストリームの命令を解釈できなかった (RFC 9204 §6 の
     /// `QPACK_ENCODER_STREAM_ERROR`)。
     QpackEncoderStreamError,
+    /// 0x0202 デコーダストリームの命令を解釈できなかった (RFC 9204 §6 の
+    /// `QPACK_DECODER_STREAM_ERROR`)。
+    QpackDecoderStreamError,
     /// 0x0817b3dd アプリケーションプロトコルの交渉に失敗した
     /// (draft-ietf-webtrans-http3-16 §3.3、§9.5 の `WT_ALPN_ERROR`)。
     ///
@@ -91,7 +97,9 @@ impl Http3ErrorCode {
             Self::MessageError => 0x010e,
             Self::ConnectError => 0x010f,
             Self::VersionFallback => 0x0110,
+            Self::QpackDecompressionFailed => 0x0200,
             Self::QpackEncoderStreamError => 0x0201,
+            Self::QpackDecoderStreamError => 0x0202,
             Self::AlpnError => 0x0817_b3dd,
             Self::FlowControlError => 0x045d_4487,
         }
@@ -109,6 +117,19 @@ pub enum CodecError {
     VarIntOverflow,
     /// 予約ビットや長さフィールドが仕様に反する。
     MalformedField,
+    /// QPACK のテーブル参照が不正。存在しない静的索引 (RFC 9204 §3.1)、動的
+    /// テーブルへの参照 (§2.2.3)、0 でない Required Insert Count (§4.5.1.1)。
+    ///
+    /// 動的テーブルの容量を 0 で通知しているので、どれも相手の誤り。RFC は
+    /// `QPACK_DECOMPRESSION_FAILED` の**接続エラー**を求める (MUST)。
+    QpackInvalidReference,
+    /// フィールドセクションを解けなかった。途中で尽きた、整数や長さが大きすぎる、
+    /// ハフマン符号が壊れている、Base が負。
+    ///
+    /// こちらは**そのストリームだけ**の誤り (RFC 9204 §7.4: 要求ストリームなら
+    /// `QPACK_DECOMPRESSION_FAILED` のストリームエラー)。静的テーブルだけなら
+    /// 状態を共有しないので、接続を落とす理由が無い。
+    QpackDecompression,
 }
 
 /// クレート全体で共有するエラー型。
@@ -325,7 +346,9 @@ mod tests {
         // RFC 9204 §6: "QPACK_ENCODER_STREAM_ERROR (0x0201)"。0x0200 は
         // QPACK_DECOMPRESSION_FAILED、0x0202 は QPACK_DECODER_STREAM_ERROR で、
         // ここも 1 つずれやすい。
+        assert_eq!(Http3ErrorCode::QpackDecompressionFailed.to_u64(), 0x0200);
         assert_eq!(Http3ErrorCode::QpackEncoderStreamError.to_u64(), 0x0201);
+        assert_eq!(Http3ErrorCode::QpackDecoderStreamError.to_u64(), 0x0202);
         // draft-ietf-webtrans-http3-16 §9.5: "Name: WT_ALPN_ERROR" "Value: 0x0817b3dd"。
         assert_eq!(Http3ErrorCode::AlpnError.to_u64(), 0x0817_b3dd);
         // 同 §9.5: "Name: WT_FLOW_CONTROL_ERROR" "Value: 0x045d4487"。
@@ -353,7 +376,9 @@ mod tests {
             Http3ErrorCode::MessageError,
             Http3ErrorCode::ConnectError,
             Http3ErrorCode::VersionFallback,
+            Http3ErrorCode::QpackDecompressionFailed,
             Http3ErrorCode::QpackEncoderStreamError,
+            Http3ErrorCode::QpackDecoderStreamError,
             Http3ErrorCode::AlpnError,
             Http3ErrorCode::FlowControlError,
         ];

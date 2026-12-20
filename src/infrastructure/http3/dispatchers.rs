@@ -27,6 +27,9 @@ use crate::domain::values::session_ids::SessionId;
 use crate::infrastructure::codecs::http3_frames::{
     RESERVED_FRAME_TYPES, WEBTRANSPORT_BIDIRECTIONAL_SIGNAL, frame_types, stream_types,
 };
+use crate::infrastructure::codecs::qpack::{
+    DecoderInstructionInspector, inspect_encoder_instructions,
+};
 use crate::infrastructure::http3::connect_requests::skip_to_headers;
 use crate::infrastructure::http3::readers::{discard_raw, read_frame_body_within, read_var_int};
 use std::collections::{HashMap, VecDeque};
@@ -670,10 +673,7 @@ async fn route_unidirectional(
                 refuse_encoder_instructions(&connection, receiver).await;
                 return;
             }
-            // デコーダストリームは黙って読み捨てる。こちらはエンコーダ命令を
-            // 送らないが、Stream Cancellation (RFC 9204 §4.4.2) は相手が
-            // ストリームをリセットしただけで正当に届く。厳しくすると正当な相手で落ちる。
-            drain_quietly(&connection, receiver).await;
+            refuse_decoder_instructions(&connection, receiver).await;
         }
         stream_types::PUSH => {
             // 「クライアントはプッシュストリームを送ってはならない。サーバは
@@ -922,34 +922,15 @@ fn read_goaway_identifier(payload: &[u8]) -> Result<u64> {
     Ok(identifier)
 }
 
-/// 中身を読み捨てながらストリームを開いたままにする。
-///
-/// **終わったら接続エラー。** QPACK のエンコーダ／デコーダストリームも重要
-/// ストリームで、「送り手はどちらのストリームも閉じてはならず、閉じられたことは
-/// `H3_CLOSED_CRITICAL_STREAM` の接続エラーとして扱わなければならない」
-/// (RFC 9204 §4.2)。制御ストリームと同じ扱いにする。接続そのものが終わっていた
-/// 場合は [`close_connection`] が何もしない。
-async fn drain_quietly(connection: &quinn::Connection, mut receiver: quinn::RecvStream) {
-    let mut scratch = [0u8; 256];
-    while receiver.read(&mut scratch).await.map(|read| read.is_some()).unwrap_or(false) {}
-    close_connection(connection, Http3ErrorCode::ClosedCriticalStream);
-}
-
 /// 相手の QPACK エンコーダストリームを見張る。容量 0 の設定以外が届いたら接続エラー。
 ///
-/// 動的テーブルの容量は 0 で通知している (`QPACK_MAX_TABLE_CAPACITY`)。接続エラーに
-/// するのは、RFC 9204 §4.3.1 の "The decoder MUST treat a new dynamic table capacity
-/// value that exceeds this limit as a connection error of type
-/// QPACK_ENCODER_STREAM_ERROR" と、容量 0 の表への挿入・複製 (どれも収まらない)。
+/// 判定は [`inspect_encoder_instructions`]。**型だけ書いて開いておくのも正当。**
+/// その場合は終わるまで待つ。
 ///
-/// **容量 0 の設定 (`0x20`) は通す。** §3.2.3 は容量 0 の相手へは命令を送るなと
-/// 求めるが、受け手を接続エラーにする規定は §4.3.1 の「上限を超える」だけで、0 は
-/// 超えない。実測した Chromium 156 は接続のたびに `0x20` を 1 バイト送ってくる。
-/// 弾くとブラウザの拡張 CONNECT がすべて失敗する。値 0 は 5 ビット前置整数で
-/// 1 バイトにしか表せないので、`0x20` だけを見ればよい。
-///
-/// **型だけ書いて開いておくのも正当。** その場合は終わるまで待ち、終わったら
-/// [`drain_quietly`] と同じく `H3_CLOSED_CRITICAL_STREAM`。
+/// **終わったら接続エラー。** QPACK のエンコーダ／デコーダストリームも重要
+/// ストリームで、閉じられたことは `H3_CLOSED_CRITICAL_STREAM` の接続エラー
+/// (RFC 9204 §4.2)。制御ストリームと同じ扱い。接続そのものが終わっていた場合は
+/// [`close_connection`] が何もしない。
 async fn refuse_encoder_instructions(
     connection: &quinn::Connection,
     mut receiver: quinn::RecvStream,
@@ -957,7 +938,7 @@ async fn refuse_encoder_instructions(
     let mut scratch = [0u8; 64];
     let code = loop {
         match receiver.read(&mut scratch).await {
-            Ok(Some(read)) if scratch[..read].iter().all(|byte| *byte == SET_ZERO_CAPACITY) => {}
+            Ok(Some(read)) if inspect_encoder_instructions(&scratch[..read]).is_ok() => {}
             Ok(Some(_)) => break Http3ErrorCode::QpackEncoderStreamError,
             _ => break Http3ErrorCode::ClosedCriticalStream,
         }
@@ -965,8 +946,26 @@ async fn refuse_encoder_instructions(
     close_connection(connection, code);
 }
 
-/// 動的テーブルの容量を 0 にする命令 (Set Dynamic Table Capacity、RFC 9204 §4.3.1)。
-const SET_ZERO_CAPACITY: u8 = 0b0010_0000;
+/// 相手の QPACK デコーダストリームを見張る。Stream Cancellation 以外は接続エラー。
+///
+/// 判定は [`DecoderInstructionInspector`]。以前は黙って読み捨てていたが、
+/// Section Acknowledgment と Insert Count Increment は、動的テーブルを使わない
+/// こちらへは来てはならない (RFC 9204 §4.4.1、§4.4.3 の MUST)。
+async fn refuse_decoder_instructions(
+    connection: &quinn::Connection,
+    mut receiver: quinn::RecvStream,
+) {
+    let mut scratch = [0u8; 64];
+    let mut inspector = DecoderInstructionInspector::default();
+    let code = loop {
+        match receiver.read(&mut scratch).await {
+            Ok(Some(read)) if inspector.inspect(&scratch[..read]).is_ok() => {}
+            Ok(Some(_)) => break Http3ErrorCode::QpackDecoderStreamError,
+            _ => break Http3ErrorCode::ClosedCriticalStream,
+        }
+    };
+    close_connection(connection, code);
+}
 
 /// 知らない型のストリームの読み取りを中止する (RFC 9114 §6.2)。
 fn abort_reading(mut receiver: quinn::RecvStream) {

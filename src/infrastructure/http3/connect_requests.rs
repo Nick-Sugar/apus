@@ -306,13 +306,6 @@ fn parse_connect_request(block: &[u8]) -> Result<ConnectRequest> {
         let line = line?;
         let name = line.name.as_ref();
         let value = read_field_value(&line)?;
-        if name.is_empty() {
-            // 名前を知らない静的索引。復号器が空の名前で返す印で、ワイヤに空の
-            // 名前が載っていたわけではない (リテラルの空名は復号器が弾く)。
-            // 通常フィールドとして数え、中身は見ない。
-            seen.regular = true;
-            continue;
-        }
         verify_field_name(name)?;
         if !name.starts_with(b":") {
             seen.regular = true;

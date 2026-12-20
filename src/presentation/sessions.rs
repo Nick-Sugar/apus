@@ -46,7 +46,9 @@ use crate::infrastructure::codecs::http3_frames::{
     Http3Frame, encode_http3_frame, encode_web_transport_stream_header,
     encode_web_transport_unidirectional_header,
 };
-use crate::infrastructure::http3::dispatchers::{BidirectionalStream, SessionInboxReader};
+use crate::infrastructure::http3::dispatchers::{
+    BidirectionalStream, QueuedDatagram, SessionInboxReader,
+};
 use crate::presentation::connections::WebTransportConnection;
 use crate::presentation::streams::{RecvStream, SendStream, session_gone, wait_session_end};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -293,7 +295,7 @@ impl SessionCore {
 }
 
 /// このセッション宛のデータグラムを待つ受け口。溢れたぶんは届かない。
-type DatagramInbox = tokio::sync::mpsc::Receiver<Vec<u8>>;
+type DatagramInbox = tokio::sync::mpsc::Receiver<QueuedDatagram>;
 
 /// 相手が開いた双方向ストリームを待つ受け口。
 type BidirectionalInbox = tokio::sync::mpsc::UnboundedReceiver<BidirectionalStream>;
@@ -406,9 +408,13 @@ impl Session {
         if !self.accepts_datagrams() {
             return Err(Error::Closed);
         }
-        let mut payload = vec![0u8; data.len() + 8];
-        let written = write_datagram_payload(self.to_id(), data, &mut payload)?;
-        payload.truncate(written);
+        // 前置きだけを手元に書き、中身と合わせてちょうどの大きさで 1 度だけ確保する。
+        // 中身ぶんを先にゼロで埋めてから写すと、送るたびに同じ量を 2 度なめる。
+        let mut prefix = [0u8; 8];
+        let prefix_len = write_datagram_payload(self.to_id(), &[], &mut prefix)?;
+        let mut payload = Vec::with_capacity(prefix_len + data.len());
+        payload.extend_from_slice(&prefix[..prefix_len]);
+        payload.extend_from_slice(data);
         self.connection.peek_quinn().send_datagram(payload.into())?;
         Ok(())
     }
@@ -418,7 +424,7 @@ impl Session {
     /// 他のセッション宛は接続側で振り分けられるので、ここには来ない。
     pub async fn read_datagram(&self) -> Result<Vec<u8>> {
         let mut inbox = self.datagrams.lock().await;
-        inbox.recv().await.ok_or(Error::Closed)
+        inbox.recv().await.map(QueuedDatagram::into_payload).ok_or(Error::Closed)
     }
 
     // --- ストリーム ---

@@ -94,6 +94,40 @@ Fields、拡張 CONNECT) は、決め打ちの例だけでは足りない。2 �
 - wtransport の手元を IPv4 で開いたら URL も IP で書く。`localhost` は `::1` が先に
   引けて `InvalidRemoteAddress` になる。
 
+## 測ってから直す (`bench/`)
+
+`bench/` は同じ負荷を apus と素の quinn (apus の TLS と transport 設定で組む) に
+かけて並べる。差が本クレートの層の重さ。DinD の `dev` で release で回す。
+
+```bash
+cd bench && cargo run --release -- 3
+```
+
+`BENCH_SIDE=apus` で片方だけ、`BENCH_WORKLOAD=small` (`bulk`・`datagram`) で 1 つの
+負荷だけにできる。`dev` には perf が入る (`apt-get install linux-perf`) ので
+`perf record -g` でその側だけ取れる。
+
+2026-12 時点 (ループバック、24 コア):
+
+| 負荷 | quinn | apus |
+|------|-------|------|
+| 1 本で 256 MiB | 約 815 MiB/s | 約 775 MiB/s (95%) |
+| 1 KiB 往復の短いストリーム 2 万本 (64 並行) | 約 6 万本/s | 約 3.4 万本/s (約 60%) |
+| 1000 バイトのデータグラム送信 | 約 55 万通/s | 約 52 万通/s (約 95%) |
+
+**短いストリームの差は 1 本ごとの手数の積み重ね**で、特定の 1 箇所ではない。
+相手側の見出しの読み取り (`classify_bidirectional`、可変長整数を quinn から 3 回に
+分けて読む) が約 6%、セッションの終わりの見張りが約 3%、見出しの書き込みと
+枠の予約が約 2% ずつ。プロファイルの最大は quinn の接続状態の錠の取り合いで、
+こちらが quinn を 1 回多く呼ぶたびに効く。
+
+試して効かなかったもの (繰り返さない):
+
+- **終わりの待ちを読み書きの後に登録する。** 往復では読み取りがほぼ必ず待ちに
+  入るので登録は避けられず、差は誤差だった。
+- 見出しを 1 回で読むには読みすぎたぶんを要求ストリームの解析へ渡す仕組みが要る。
+  守りの判定を重ねた経路に手を入れて最大 2〜3% なので見送った。
+
 ## 環境の落とし穴
 
 - **PowerShell でソースを書き換えない。** PS 5.1 の `Get-Content` / `Set-Content` は
@@ -424,6 +458,12 @@ quinn は方針を応用に委ねている。**常時は掛けない** — 1 往
 **データグラムのキューは有界。** 応用が読まない間、相手は送るだけでメモリを
 伸ばせる。quinn の受信バッファは有界だが、駆動役が吸い出して積むので効かない。
 `try_send` で溢れたら捨てる。到達保証がないので捨ててよい。
+**量は接続ごとのバイト数で数える** (`MAX_QUEUED_DATAGRAM_BYTES`、quinn 自身の受信
+バッファと同じ 1.25 MB)。件数 (`MAX_QUEUED_DATAGRAMS`) は小さいものを並べられたときの
+歯止めにすぎない。セッションごとの件数だけで絞ると、小さすぎれば吸い出したぶん
+quinn 単体より取りこぼし (64 通で約 83%、quinn は約 97%)、大きくすれば 16 セッションぶん
+掛け算になる。予算は `QueuedDatagram` が落ちるときに戻る — 読まれても、セッションごと
+消えても。
 
 **決定と書き込みを同じ錠の中に置く。** `send_goaway` は識別子の決定・記録・
 書き込みを制御ストリームの錠の内側で行う。決定を外に出すと、同時に呼ばれたとき
@@ -765,7 +805,7 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
   `package-lock.json` を追跡しているぶん放置すると古びるので、**手で
   `npm audit` を回すこと。** 戻すなら検出 (`audit.yml`) と更新 (`dependabot.yml`)
   を対で足す。
-- **`sample/`・`fuzz/`・`interop/`・`docker/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
+- **`sample/`・`fuzz/`・`interop/`・`bench/`・`docker/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
   `ci.yml` の `cargo package --no-verify` が中身を見ている。組み直しは省いてよい
   — 詰めたものが組めるかは `cargo publish` が上げる前に必ず見る。
 - **action は commit で固定する。** `@v4` はタグ、`dtolnay/rust-toolchain@stable` に

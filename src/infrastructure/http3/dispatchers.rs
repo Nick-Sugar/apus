@@ -30,7 +30,7 @@ use crate::infrastructure::codecs::http3_frames::{
 use crate::infrastructure::http3::connect_requests::skip_to_headers;
 use crate::infrastructure::http3::readers::{discard_raw, read_frame_body_within, read_var_int};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -132,7 +132,45 @@ const FRAMES_FORBIDDEN_ON_REQUEST: [u64; 7] = [
 /// 吸い出して積むので効かない。データグラムは元々到達を保証しないので、溢れたら
 /// 捨てるのが筋。ストリームの 2 本は QUIC の同時ストリーム上限で頭打ちになる
 /// (受け取っても閉じるまで枠は空かない)。
-pub const MAX_QUEUED_DATAGRAMS: usize = 64;
+///
+/// 量を抑えるのは [`MAX_QUEUED_DATAGRAM_BYTES`] のほう。こちらは中身の小さい
+/// データグラムを並べられたときの件数の歯止め。
+pub const MAX_QUEUED_DATAGRAMS: usize = 1024;
+
+/// 接続 1 つで溜められるデータグラムの合計バイト数。セッションを何本開かれても
+/// 合計はこれを超えない。
+///
+/// quinn 自身のデータグラム受信バッファの既定 (1.25 MB) と同じにしてある。
+/// **件数だけで絞っていたとき (64 通) は、駆動役が quinn から吸い出すせいで耐えられる
+/// 量が quinn 単体の約 20 分の 1 に縮んでいた。** 1000 バイトを 20 万通並べると
+/// quinn 単体は約 97% 届くのに、本クレートは約 83% だった。件数を上げるだけだと
+/// 1 接続 16 セッションぶん掛け算になるので、量は接続でまとめて数える。
+pub const MAX_QUEUED_DATAGRAM_BYTES: usize = 1_250_000;
+
+/// 溜めているデータグラム 1 通。
+///
+/// **捨てられた時点で接続の予算へ戻す** — 読まれたときも、読まれないまま
+/// セッションごと消えたときも。戻す場所を経路ごとに書くと漏れるので、所有物に
+/// させる (`SessionRegistration` と同じ形)。
+#[derive(Debug)]
+pub struct QueuedDatagram {
+    payload: Vec<u8>,
+    charge: usize,
+    budget: Arc<AtomicUsize>,
+}
+
+impl QueuedDatagram {
+    /// 中身を取り出す。予算はこの値が落ちるときに戻る。
+    pub fn into_payload(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.payload)
+    }
+}
+
+impl Drop for QueuedDatagram {
+    fn drop(&mut self) {
+        self.budget.fetch_sub(self.charge, Ordering::AcqRel);
+    }
+}
 
 // ストリームの型を待つのに**期限は置かない。**
 //
@@ -152,7 +190,7 @@ pub type BidirectionalStream = (quinn::SendStream, quinn::RecvStream);
 
 /// セッション 1 つぶんの受信キュー (送る側)。
 struct SessionInbox {
-    datagrams: mpsc::Sender<Vec<u8>>,
+    datagrams: mpsc::Sender<QueuedDatagram>,
     bidirectional: mpsc::UnboundedSender<BidirectionalStream>,
     unidirectional: mpsc::UnboundedSender<quinn::RecvStream>,
 }
@@ -161,7 +199,7 @@ struct SessionInbox {
 #[derive(Debug)]
 pub struct SessionInboxReader {
     /// このセッション宛のデータグラム。溢れたぶんは届かない。
-    pub datagrams: mpsc::Receiver<Vec<u8>>,
+    pub datagrams: mpsc::Receiver<QueuedDatagram>,
     /// このセッションに属する双方向ストリーム。
     pub bidirectional: mpsc::UnboundedReceiver<BidirectionalStream>,
     /// このセッションに属する単方向ストリーム。
@@ -205,6 +243,8 @@ pub struct Dispatcher {
     qpack_encoder_taken: Arc<AtomicBool>,
     /// QPACK デコーダストリームの席。接続に 1 本だけ。
     qpack_decoder_taken: Arc<AtomicBool>,
+    /// 溜めているデータグラムの合計バイト数 ([`MAX_QUEUED_DATAGRAM_BYTES`])。
+    datagram_bytes: Arc<AtomicUsize>,
 }
 
 impl core::fmt::Debug for Dispatcher {
@@ -225,6 +265,7 @@ impl Dispatcher {
             control_taken: Arc::new(AtomicBool::new(false)),
             qpack_encoder_taken: Arc::new(AtomicBool::new(false)),
             qpack_decoder_taken: Arc::new(AtomicBool::new(false)),
+            datagram_bytes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -366,14 +407,30 @@ impl Dispatcher {
     /// 待たずに捨てるのが要点。ここで待つと駆動役が止まり、他のセッション宛や
     /// ストリームの受け取りまで巻き添えになる。捨てても仕様の範囲内で、
     /// データグラムは元々落ちるもの (RFC 9221)。
-    fn deliver_datagram(&self, session_id: SessionId, payload: Vec<u8>) {
+    ///
+    /// 予算を取ってから写す。溢れて捨てるものは写さない。
+    // 新しい stable は `fetch_update` を `try_update` へ改名して非推奨にしたが、
+    // `try_update` は rust-version (1.87) に無い。上げるまでは旧名を使う。
+    #[allow(deprecated)]
+    fn deliver_datagram(&self, session_id: SessionId, payload: &[u8]) {
         let Ok(routes) = self.routes.lock() else {
             return;
         };
         let Some(inbox) = routes.inboxes.get(&session_id) else {
             return;
         };
-        let _ = inbox.datagrams.try_send(payload);
+        let charge = payload.len();
+        // 取るのと判定を 1 つにする。読む側が並行して戻すので、分けると越えうる。
+        let reserved = self.datagram_bytes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+            queued.checked_add(charge).filter(|total| *total <= MAX_QUEUED_DATAGRAM_BYTES)
+        });
+        if reserved.is_err() {
+            return;
+        }
+        let datagram =
+            QueuedDatagram { payload: payload.to_vec(), charge, budget: self.datagram_bytes.clone() };
+        // 件数で溢れたら、返ってきた値が落ちて予算が戻る。
+        let _ = inbox.datagrams.try_send(datagram);
     }
 
     /// 要求を受け取る口があるか。サーバ側だけが用意する。
@@ -553,7 +610,7 @@ fn route_datagram(dispatcher: &Dispatcher, payload: &[u8]) {
         // クォータストリーム ID が壊れているものは捨てる。
         return;
     };
-    dispatcher.deliver_datagram(datagram.session_id, datagram.application_data.to_vec());
+    dispatcher.deliver_datagram(datagram.session_id, datagram.application_data);
 }
 
 /// 単方向ストリームの型を読んで振り分ける。
@@ -955,8 +1012,8 @@ mod tests {
         // クォータ ID 1 宛。
         route_datagram(&dispatcher, &[0x01, b'b']);
 
-        assert_eq!(first.datagrams.recv().await.expect("delivered"), b"a");
-        assert_eq!(second.datagrams.recv().await.expect("delivered"), b"b");
+        assert_eq!(first.datagrams.recv().await.expect("delivered").into_payload(), b"a");
+        assert_eq!(second.datagrams.recv().await.expect("delivered").into_payload(), b"b");
     }
 
     #[tokio::test]
@@ -967,7 +1024,62 @@ mod tests {
         route_datagram(&dispatcher, &[0x00, b'y']);
 
         // 未登録宛は捨てられ、自分宛だけが届く。
-        assert_eq!(inbox.datagrams.recv().await.expect("delivered"), b"y");
+        assert_eq!(inbox.datagrams.recv().await.expect("delivered").into_payload(), b"y");
+    }
+
+    /// クォータ ID 0 宛で、中身が `len` バイトのデータグラム。
+    fn make_datagram(len: usize) -> Vec<u8> {
+        let mut payload = vec![0u8; len + 1];
+        payload[0] = 0x00;
+        payload
+    }
+
+    #[tokio::test]
+    async fn drops_datagrams_beyond_the_connection_byte_budget() {
+        let dispatcher = Dispatcher::new();
+        let mut first = dispatcher.register(make_session_id(0));
+        let _second = dispatcher.register(make_session_id(1));
+        let half = MAX_QUEUED_DATAGRAM_BYTES / 2;
+
+        route_datagram(&dispatcher, &make_datagram(half));
+        route_datagram(&dispatcher, &make_datagram(half));
+        // 予算ちょうどで満ち、別のセッション宛でも 1 バイトも入らない。
+        let mut other = make_datagram(1);
+        other[0] = 0x01;
+        route_datagram(&dispatcher, &other);
+        assert_eq!(dispatcher.datagram_bytes.load(Ordering::Acquire), MAX_QUEUED_DATAGRAM_BYTES);
+
+        // 1 通読めば、そのぶんだけ戻って次が入る。
+        let read = first.datagrams.recv().await.expect("delivered").into_payload();
+        assert_eq!(read.len(), half);
+        route_datagram(&dispatcher, &make_datagram(half));
+        assert_eq!(dispatcher.datagram_bytes.load(Ordering::Acquire), MAX_QUEUED_DATAGRAM_BYTES);
+        assert_eq!(first.datagrams.recv().await.expect("delivered").into_payload().len(), half);
+        assert_eq!(first.datagrams.recv().await.expect("delivered").into_payload().len(), half);
+        assert!(first.datagrams.try_recv().is_err(), "the third was dropped, not queued");
+    }
+
+    #[test]
+    fn returns_the_budget_of_datagrams_left_unread_when_the_session_goes() {
+        let dispatcher = Dispatcher::new();
+        let inbox = dispatcher.register(make_session_id(0));
+        route_datagram(&dispatcher, &make_datagram(1000));
+        route_datagram(&dispatcher, &make_datagram(1000));
+        assert_eq!(dispatcher.datagram_bytes.load(Ordering::Acquire), 2000);
+
+        drop(inbox);
+        assert_eq!(dispatcher.datagram_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn returns_the_budget_of_a_datagram_dropped_for_the_count_limit() {
+        let dispatcher = Dispatcher::new();
+        let _inbox = dispatcher.register(make_session_id(0));
+        for _ in 0..=MAX_QUEUED_DATAGRAMS {
+            route_datagram(&dispatcher, &make_datagram(10));
+        }
+        // 件数で溢れた 1 通は予算に残らない。
+        assert_eq!(dispatcher.datagram_bytes.load(Ordering::Acquire), MAX_QUEUED_DATAGRAMS * 10);
     }
 
     #[test]

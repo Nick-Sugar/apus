@@ -14,7 +14,7 @@ categories = ["network-programming"]
 # 全部入れるので、外さないと `sample/nextjs/package-lock.json` (数百 KB) や
 # `node_modules` を生む一式まで一緒に上がる。使う側が取るのはクレートであって
 # リポジトリではない。`ci.yml` の `cargo package` が中身を見ている。
-exclude = ["/sample", "/fuzz", "/.github", "/.claude"]
+exclude = ["/sample", "/fuzz", "/docker", "/.github", "/.claude"]
 
 [dependencies]
 # QUIC トランスポート。TLS は rustls、ランタイムは tokio。

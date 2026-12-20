@@ -748,7 +748,7 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
   `package-lock.json` を追跡しているぶん放置すると古びるので、**手で
   `npm audit` を回すこと。** 戻すなら検出 (`audit.yml`) と更新 (`dependabot.yml`)
   を対で足す。
-- **`sample/` と `fuzz/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
+- **`sample/`・`fuzz/`・`docker/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
   `ci.yml` の `cargo package --no-verify` が中身を見ている。組み直しは省いてよい
   — 詰めたものが組めるかは `cargo publish` が上げる前に必ず見る。
 - **action は commit で固定する。** `@v4` はタグ、`dtolnay/rust-toolchain@stable` に
@@ -785,6 +785,27 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
   入れるなら先に一括整形が要る。診断の設定は `Cargo.toml` の `[lints]` にある。
 
 ## よく使うコマンド
+
+**検証と開発は DinD の中で回す。** `docker/compose.yml` の `dev` が作業場所で、
+Rust の stable・nightly・cargo-fuzz と docker CLI を持つ。docker CLI は隣の `dind`
+(入れ子のデーモン) を指すので、検証で立てるコンテナはホストのデーモンに載らない。
+ビルド成果物は名前付きボリューム (`/cache/target`) に置き、Windows 側の `target/`
+と混ぜない。Windows では動かない fuzz もここで回る。
+
+```bash
+docker compose -f docker/compose.yml up -d --build
+```
+
+```bash
+docker compose -f docker/compose.yml exec dev cargo test
+```
+
+- `dind` は TLS つき (2376)。証明書はデーモンが作り、`docker-certs` ボリュームで
+  `dev` にだけ渡す。証明書が `docker` 宛てなので、別名 `docker` で繋ぐ。
+  **TLS なしの 2375 に戻さない** — Docker が非推奨にしていて、次の版で起動しなくなる。
+- `docker/` も公開するクレートには詰めない (`Cargo.toml` の `exclude`)。
+
+以下のコマンドは `dev` の中で打つ。
 
 ```bash
 cargo test

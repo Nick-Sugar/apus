@@ -78,6 +78,22 @@ Fields、拡張 CONNECT) は、決め打ちの例だけでは足りない。2 �
 読める」ことしか言わない。両方が同じ誤解をしていれば通るので、仕様との照合は
 相変わらず決め打ちの例と手書きの相手の仕事。
 
+### 独立実装と繋ぐ (`interop/`)
+
+結合テストの相手は apus 自身か手書きの quinn で、どちらも本クレートと同じ読み方を
+写しうる。`interop/` は HTTP/3 から上を独立に書いた **wtransport** と両方向で繋ぐ。
+双方向・単方向ストリーム、データグラム、終了カプセルの符号と理由を見る。
+`interop.yml` が PR・master・週次で回す。
+
+- **別 crate にしてある。** wtransport は Rust 1.88 以上で、本体の最低版 (1.87) より
+  新しいので dev-dependency にできない。fuzz と同じく空の `[workspace]` で外す。
+- **リセット符号は突き合わせない。** wtransport 0.7.2 は draft §4.4 の写像をせず
+  生の値を渡す。合わなくてもどちらの正しさも言えない。
+- wtransport の `close` は QUIC 接続ごと閉じる (終了カプセルを送らない)。終了カプセルを
+  突き合わせられるのは apus → wtransport の向きだけ。
+- wtransport の手元を IPv4 で開いたら URL も IP で書く。`localhost` は `::1` が先に
+  引けて `InvalidRemoteAddress` になる。
+
 ## 環境の落とし穴
 
 - **PowerShell でソースを書き換えない。** PS 5.1 の `Get-Content` / `Set-Content` は
@@ -731,7 +747,7 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
 ## CI
 
 **CI/CD で見るのは本クレートの試験・ビルド・公開だけ。** `.github/workflows` に
-3 つあり、役割が分かれているので、どれか 1 つでは足りない。
+5 つあり、役割が分かれているので、どれか 1 つでは足りない。
 
 | workflow | 回すもの | いつ |
 |----------|----------|------|
@@ -739,16 +755,17 @@ WebTransport にプリフライトは無く、同一オリジンポリシーも�
 | `audit.yml` | `cargo audit --deny warnings` | push (master)、PR、毎週月曜 |
 | `release.yml` | 版の照合、`cargo test`、`cargo publish` | `v*` の tag |
 | `fuzz.yml` | `cargo fuzz run` (5 ターゲット、nightly) | 毎週月曜、復号器か `fuzz/` を触った PR |
+| `interop.yml` | `interop/` の clippy と wtransport との相互接続テスト | push (master)、PR、毎週月曜 |
 
 - **`ci.yml` が無いと、仕様違反を固定した結合テストが 1 度も回らない。** 実際に
   無かった。回らないテストは防波堤にならない。
-- `permissions` は既定に頼らず各 workflow で絞る。3 つとも `contents: read`。
+- `permissions` は既定に頼らず各 workflow で絞る。どれも `contents: read`。
 - **見本 (`sample/`) は CI で見ない。** C# のビルドも `npm audit` も外してある。
   相互運用は手で回す (`sample/README.md`)。`sample/nextjs` の依存だけは
   `package-lock.json` を追跡しているぶん放置すると古びるので、**手で
   `npm audit` を回すこと。** 戻すなら検出 (`audit.yml`) と更新 (`dependabot.yml`)
   を対で足す。
-- **`sample/`・`fuzz/`・`docker/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
+- **`sample/`・`fuzz/`・`interop/`・`docker/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
   `ci.yml` の `cargo package --no-verify` が中身を見ている。組み直しは省いてよい
   — 詰めたものが組めるかは `cargo publish` が上げる前に必ず見る。
 - **action は commit で固定する。** `@v4` はタグ、`dtolnay/rust-toolchain@stable` に

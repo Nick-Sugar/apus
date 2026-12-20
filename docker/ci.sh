@@ -4,6 +4,8 @@
 #   docker compose -f docker/compose.yml exec dev sh docker/ci.sh
 #
 # fuzz は 1 ターゲットあたり FUZZ_SECONDS 秒 (既定 30)。0 で飛ばす。
+# 実際の Chromium との往復 (`e2e/`) は E2E=0 で飛ばす。初回は Playwright の
+# イメージを取ってくるので数分かかる。
 set -eu
 cd /work
 
@@ -23,6 +25,11 @@ step audit;    cargo audit --deny warnings
 
 step interop
 (cd interop && cargo clippy --all-targets -- -D warnings && cargo test)
+
+if [ "${E2E:-1}" != 0 ]; then
+    step "e2e (chromium)"
+    sh e2e/run.sh
+fi
 
 seconds=${FUZZ_SECONDS:-30}
 if [ "$seconds" -gt 0 ]; then

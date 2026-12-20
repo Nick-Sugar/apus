@@ -21,6 +21,10 @@ services:
     volumes:
       - dind-data:/var/lib/docker
       - docker-certs:/certs
+      # 入れ子のコンテナへ同じパスで渡すため (`e2e/run.sh` の `-v /work:/work`)。
+      # `-v` のパスは `dind` の中で解かれるので、`dev` と同じ場所に置く。
+      - ..:/work
+      - cargo-target:/cache/target
     # デーモンが作る証明書は `docker` 宛て。その名前で引けるようにする。
     networks:
       default:

@@ -155,6 +155,26 @@ quinn 0.11 (`quinn/src/connection.rs` の `ConnectionDriver::poll`) は、接続
 - 見出しを 1 回で読むには読みすぎたぶんを要求ストリームの解析へ渡す仕組みが要る。
   守りの判定を重ねた経路に手を入れて最大 2〜3% なので見送った。
 
+### 実際の Chromium と繋ぐ (`e2e/`)
+
+手書きのブラウザ相当品は自分の思い込みを写す (「ブラウザ相互運用」)。`e2e/` は
+本物の Chromium (Playwright の公式イメージ) を DinD の上で動かし、見本サーバ
+(`sample/server`) と繋ぐ。確かめるのは、確立、サーバが開くストリーム、データグラム、
+双方向・単方向の折り返し、3 MiB の往復、断られる経路、2 ページ間のチャット、
+ブラウザが閉じたときの終了符号 (42) がサーバに届くこと。`docker/ci.sh` に入っている。
+
+```bash
+docker compose -f docker/compose.yml exec dev sh e2e/run.sh
+```
+
+- **`dind` にも `/work` と `/cache/target` を繋いである。** `docker run -v` のパスは
+  `dind` の中で解かれるので、`dev` と同じ場所に無いと入れ子のコンテナへ渡せない。
+- `--network host` は `dind` の名前空間。ホストのポートには触れない。
+- ページは `http://localhost:8080` から配る。WebTransport は安全な文脈が要り、
+  localhost はその扱い。オリジンは見本サーバの許可に当たる。
+- 2026-12 時点で Chromium 161 (Playwright 1.66.1) で全部通る。版は `run.sh` の
+  `PLAYWRIGHT` で上げる。
+
 ## 環境の落とし穴
 
 - **PowerShell でソースを書き換えない。** PS 5.1 の `Get-Content` / `Set-Content` は
@@ -180,7 +200,7 @@ quinn 0.11 (`quinn/src/connection.rs` の `ConnectionDriver::poll`) は、接続
   (§6)、保留溢れの `WT_BUFFERED_STREAM_REJECTED` (§4.6)、サブプロトコル交渉 (§3.3)
 - セッション単位のフロー制御 (draft-16 §5、#12)。下の「セッション単位のフロー制御」。
   実測した Chromium (141・156) は `SETTINGS_WT_INITIAL_*` を出さないので、ブラウザ
-  相手では無効で 1 接続 1 セッション。**ブラウザとの実機確認はまだ** (#12 の宿題)。
+  相手では無効で 1 接続 1 セッション。ブラウザとの往復は `e2e/` が確かめている。
 
 未実装 (issue あり):
 - **RESET_STREAM_AT (§4.4、#13)。** QUIC フレームなので quinn 待ち。
@@ -893,7 +913,7 @@ docker compose -f docker/compose.yml exec dev sh docker/ci.sh
   `package-lock.json` を追跡しているぶん放置すると古びるので、**手で
   `npm audit` を回すこと。** 戻すなら検出 (`audit.yml`) と更新 (`dependabot.yml`)
   を対で足す。
-- **`sample/`・`fuzz/`・`interop/`・`bench/`・`docker/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
+- **`sample/`・`fuzz/`・`interop/`・`bench/`・`e2e/`・`docker/` は公開するクレートにも詰めない。** `Cargo.toml` の `exclude` で外し、
   `ci.yml` の `cargo package --no-verify` が中身を見ている。組み直しは省いてよい
   — 詰めたものが組めるかは `cargo publish` が上げる前に必ず見る。
 - **action は commit で固定する。** `@v4` はタグ、`dtolnay/rust-toolchain@stable` に

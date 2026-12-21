@@ -1,0 +1,22 @@
+[package]
+name = "apus-voicechat"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.87"
+description = "apus で組んだ Discord 風のボイス・ビデオ・テキストチャットの見本。apus 本体には含めない"
+publish = false
+
+# 本体のワークスペースに入れない。理由は `sample/server/Cargo.toml` と同じ。
+[workspace]
+
+[dependencies]
+apus = { path = "../../.." }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = "0.14"
+time = { version = "0.3", default-features = false, features = ["std"] }
+ring = "0.17"
+# SQLite は同梱版を組む。動かす側に libsqlite3 を求めない。
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

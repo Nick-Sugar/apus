@@ -1,0 +1,86 @@
+:root {
+  color-scheme: dark;
+  --bg: #313338;
+  --side: #2b2d31;
+  --rail: #1e1f22;
+  --hover: #3a3c42;
+  --text: #dbdee1;
+  --muted: #949ba4;
+  --accent: #5865f2;
+  --green: #23a559;
+  --red: #da373c;
+  font-family: system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
+button { font: inherit; color: inherit; cursor: pointer; }
+[hidden] { display: none !important; }
+
+.login {
+  max-width: 360px; margin: 15vh auto; padding: 32px; background: var(--side);
+  border-radius: 8px; display: grid; gap: 12px;
+}
+.login h1 { margin: 0; font-size: 22px; }
+.login p { margin: 0; color: var(--muted); font-size: 14px; }
+.login input, .composer input {
+  width: 100%; padding: 10px; border: 0; border-radius: 6px; background: var(--rail); color: var(--text); font: inherit;
+}
+.login button { padding: 10px; border: 0; border-radius: 6px; background: var(--accent); }
+.error { color: #f38688; }
+
+.app { display: grid; grid-template-columns: 72px 240px 1fr; height: 100vh; }
+
+.guilds { background: var(--rail); display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 0; overflow-y: auto; }
+.guilds button {
+  width: 48px; height: 48px; border-radius: 50%; border: 0; background: var(--bg); font-weight: 600;
+  transition: border-radius .15s;
+}
+.guilds button:hover, .guilds button[aria-current="true"] { border-radius: 16px; background: var(--accent); }
+.guilds .add { color: var(--green); font-size: 24px; }
+
+.sidebar { background: var(--side); display: flex; flex-direction: column; min-height: 0; }
+.guild-name { padding: 14px 16px; font-weight: 600; border-bottom: 1px solid var(--rail); }
+.channels { flex: 1; overflow-y: auto; padding: 8px; }
+.category { display: flex; justify-content: space-between; align-items: center; margin: 12px 4px 4px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; }
+.category button { border: 0; background: none; color: var(--muted); font-size: 16px; }
+.channel {
+  display: flex; gap: 6px; align-items: center; width: 100%; padding: 6px 8px; border: 0; border-radius: 4px;
+  background: none; color: var(--muted); text-align: left;
+}
+.channel:hover { background: var(--hover); color: var(--text); }
+.channel[aria-current="true"] { background: var(--hover); color: #fff; }
+.channel.unread { color: #fff; font-weight: 600; }
+.voice-members { list-style: none; margin: 0 0 4px 28px; padding: 0; font-size: 13px; color: var(--muted); }
+.voice-members li { padding: 2px 0; }
+.voice-members li.speaking { color: var(--green); }
+
+.voice-panel { border-top: 1px solid var(--rail); padding: 8px; }
+.voice-status { color: var(--green); font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.voice-buttons { display: flex; gap: 6px; }
+.voice-buttons button { flex: 1; padding: 6px; border: 0; border-radius: 4px; background: var(--hover); font-size: 12px; }
+.voice-buttons button[aria-pressed="false"] { background: var(--red); }
+.voice-buttons .danger { background: var(--red); }
+.me { padding: 10px 12px; background: #232428; font-size: 14px; }
+
+.main { display: flex; flex-direction: column; min-height: 0; }
+.channel-title { padding: 14px 16px; font-weight: 600; border-bottom: 1px solid var(--rail); }
+.stage {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px;
+  padding: 8px; background: #000; max-height: 50vh; overflow-y: auto;
+}
+.tile {
+  position: relative; aspect-ratio: 4 / 3; background: var(--rail); border-radius: 8px; overflow: hidden;
+  outline: 3px solid transparent; transition: outline-color .1s;
+}
+.tile.speaking { outline-color: var(--green); }
+.tile video, .tile canvas { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tile video { transform: scaleX(-1); }
+.tile .label { position: absolute; left: 8px; bottom: 8px; padding: 2px 8px; border-radius: 4px; background: #000a; font-size: 13px; }
+.messages { flex: 1; overflow-y: auto; list-style: none; margin: 0; padding: 8px 16px; }
+.message { padding: 6px 0; }
+.message .author { font-weight: 600; margin-right: 8px; }
+.message time { color: var(--muted); font-size: 12px; }
+.message .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 2px; }
+.composer { padding: 0 16px 20px; }
+.toast { position: fixed; right: 16px; bottom: 16px; margin: 0; padding: 10px 14px; border-radius: 6px; background: var(--red); color: #fff; }

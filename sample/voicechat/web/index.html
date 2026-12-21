@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>apus voicechat</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <form id="login" class="login">
+    <h1>apus voicechat</h1>
+    <p>WebTransport (HTTP/3) だけでボイス・ビデオ・テキストを運ぶ見本</p>
+    <label>名前 <input id="name" required maxlength="32" autocomplete="nickname"></label>
+    <button>入る</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+
+  <div id="app" class="app" hidden>
+    <nav id="guilds" class="guilds" aria-label="サーバ"></nav>
+    <aside class="sidebar">
+      <header id="guild-name" class="guild-name"></header>
+      <div id="channels" class="channels"></div>
+      <section id="voice-panel" class="voice-panel" hidden>
+        <div id="voice-status" class="voice-status"></div>
+        <div class="voice-buttons">
+          <button id="toggle-mic" type="button" aria-pressed="true">マイク</button>
+          <button id="toggle-cam" type="button" aria-pressed="true">カメラ</button>
+          <button id="leave-voice" type="button" class="danger">切断</button>
+        </div>
+      </section>
+      <footer id="me" class="me"></footer>
+    </aside>
+    <main class="main">
+      <header id="channel-title" class="channel-title"></header>
+      <section id="stage" class="stage" hidden aria-label="ボイスチャンネル"></section>
+      <ol id="messages" class="messages" aria-live="polite"></ol>
+      <form id="composer" class="composer">
+        <input id="body" maxlength="2000" autocomplete="off" aria-label="メッセージ">
+      </form>
+    </main>
+  </div>
+  <p id="toast" class="toast" role="status" hidden></p>
+</body>
+</html>

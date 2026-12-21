@@ -9,6 +9,10 @@
 | [server/](server/) | 上の 2 つが繋ぐ見本サーバ (Rust、apus 本体とは別 crate) | — |
 | [csharp/](csharp/) | .NET のコンソールアプリ | QUIC・TLS は msquic (`System.Net.Quic`)、HTTP/3 から上は見本の中 |
 
+[voicechat/](voicechat/) だけは相互運用の確認ではなく**応用の見本**で、自分のサーバ・ページ・
+SQLite を Docker で一式立てる (Discord 風のボイス・ビデオ・テキスト)。下の「サーバは 1 つ」は
+相互運用の見本についての決まりで、voicechat は数えない。
+
 **サーバは 1 つ。** どちらも [sample/server/src/main.rs](server/src/main.rs)
 に繋ぐ。言語ごとにサーバを分けると、相互運用で出た差が「見本の差」に見えて追えなく
 なる。

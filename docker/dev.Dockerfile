@@ -7,6 +7,8 @@
 FROM rust:1-bookworm
 
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+# compose と buildx。見本 (`sample/voicechat`) を DinD の上で組んで立てるのに使う。
+COPY --from=docker:28-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 
 RUN rustup component add clippy rustfmt \
  && rustup toolchain install nightly --profile minimal \

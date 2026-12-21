@@ -421,7 +421,11 @@ apus は WebTransport を提供するライブラリに留める。エコーや�
 ## 見本は言語ごとに分ける。サーバは 1 つに保つ
 
 `sample/` の下は言語ごとのディレクトリ (`nextjs/`、`csharp/`) と、両者が繋ぐ
-`server/`。繋ぎ先はどれも
+`server/`。
+**`voicechat/` は例外で、相互運用の確認ではなく応用の見本** (Discord 風の
+ボイス・ビデオ・テキスト、SQLite、Docker 一式)。自分のサーバとページを持ち、下の
+決まりは当てない。確かめるのは `sh sample/voicechat/e2e/run.sh` (DinD の `dev`、
+Chromium 2 枚)。`docker/ci.sh` には入れていない — 見本は CI で見ない。繋ぎ先はどれも
 `sample/server/src/main.rs` 1 つで、証明書の指紋の書き先も
 `sample/nextjs/public/certificate.json` 1 か所。**サーバや書き先を言語ごとに増やさ
 ない** — 相互運用で出た差が「見本の差」に見えて追えなくなるし、片方が古い指紋を

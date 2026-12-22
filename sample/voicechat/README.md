@@ -20,6 +20,8 @@ Chrome か Edge で <http://localhost:8080> を開き、名前を入れて入る
 ボイスチャンネル (🔊) を押すとマイクとカメラを求められる。
 
 - 使うポートは UDP 4433 (WebTransport) と TCP 8080 (ページ)。どちらもループバックにだけ出す。
+  8080 が他で埋まっていたら `VOICECHAT_WEB_PORT=8081` のように変える
+  (PowerShell なら `$env:VOICECHAT_WEB_PORT=8081` してから `up`)。
 - 発言は名前付きボリューム `voicechat_data` に残る。消すなら `docker compose -f sample/voicechat/compose.yml down -v`。
 - 証明書は起動ごとに作り直し、指紋を `certificate.json` で配る (`serverCertificateHashes`)。
   サーバを立て直したらページも読み込み直す。

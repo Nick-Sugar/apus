@@ -3,6 +3,7 @@
 #   docker compose -f sample/voicechat/compose.yml up --build
 #
 # Chrome か Edge で http://localhost:8080 を開く。どちらのポートもループバックにだけ出す。
+# 8080 が埋まっていれば VOICECHAT_WEB_PORT で変える (オリジンはポートを問わず許している)。
 name: voicechat
 
 services:
@@ -20,7 +21,7 @@ services:
   web:
     image: nginx:1-alpine
     ports:
-      - "127.0.0.1:8080:80"
+      - "127.0.0.1:${VOICECHAT_WEB_PORT:-8080}:80"
     volumes:
       - ./web:/usr/share/nginx/html:ro
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro

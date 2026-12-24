@@ -425,7 +425,12 @@ apus は WebTransport を提供するライブラリに留める。エコーや�
 **`voicechat/` は例外で、相互運用の確認ではなく応用の見本** (Discord 風の
 ボイス・ビデオ・テキスト、SQLite、Docker 一式)。自分のサーバとページを持ち、下の
 決まりは当てない。確かめるのは `sh sample/voicechat/e2e/run.sh` (DinD の `dev`、
-Chromium 2 枚)。`docker/ci.sh` には入れていない — 見本は CI で見ない。繋ぎ先はどれも
+Chromium 2 枚)。`docker/ci.sh` には入れていない — 見本は CI で見ない。
+**`broadcast/` も同じ扱いの応用の見本** (OBS のプラグイン → 中継 → ブラウザ)。確かめるのは
+`sh sample/broadcast/e2e/run.sh` (本物の OBS と Chromium)。`plugin/` は libobs に繋がるので、
+そこだけ `unsafe` を使い、ライセンスも GPL。**本体へ持ち込まない。** OBS の版で参照の
+持ち方が違う (出力が符号化器の参照を取るのは 30.0 より後) ので、参照は自分で持つ。
+相互運用の見本の繋ぎ先はどれも
 `sample/server/src/main.rs` 1 つで、証明書の指紋の書き先も
 `sample/nextjs/public/certificate.json` 1 か所。**サーバや書き先を言語ごとに増やさ
 ない** — 相互運用で出た差が「見本の差」に見えて追えなくなるし、片方が古い指紋を

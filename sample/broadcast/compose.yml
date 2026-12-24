@@ -1,0 +1,36 @@
+# apus broadcast の中継と視聴ページ。リポジトリの根で:
+#
+#   docker compose -f sample/broadcast/compose.yml up --build
+#
+# Chrome か Edge で http://localhost:8090 を開く。どちらのポートもループバックにだけ出す。
+# 8090 が埋まっていれば BROADCAST_WEB_PORT で変える (オリジンはポートを問わず許している)。
+name: broadcast
+
+services:
+  relay:
+    build:
+      context: ../..
+      dockerfile: sample/broadcast/server/Dockerfile
+    init: true
+    ports:
+      - "127.0.0.1:4434:4434/udp"
+    volumes:
+      - cert:/cert
+      # OBS のプラグインが読む。**配信の鍵が入る。** web には渡さない。
+      - ./private:/private
+    restart: unless-stopped
+
+  web:
+    image: nginx:1-alpine
+    ports:
+      - "127.0.0.1:${BROADCAST_WEB_PORT:-8090}:80"
+    volumes:
+      - ./web:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - cert:/cert:ro
+    depends_on:
+      - relay
+
+volumes:
+  # 証明書の指紋。中継が書き、web が配る。
+  cert:

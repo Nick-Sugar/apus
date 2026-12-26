@@ -12,3 +12,5 @@ pub use connections::{
     build_transport_config, load_default_roots,
 };
 pub use connections::{DEFAULT_MAX_BIDI_STREAMS, DEFAULT_MAX_UNI_STREAMS};
+// 受信側の確保量を決める窓。1 接続が握れる最悪値はこの 2 つと本数で決まる。
+pub use connections::{DEFAULT_RECEIVE_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW};

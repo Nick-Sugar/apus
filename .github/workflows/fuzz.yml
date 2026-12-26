@@ -1,0 +1,45 @@
+# 復号器の fuzz (#21)。相手が送るバイト列を解く関数を、カバレッジを頼りに叩く。
+#
+# 生成した入力での性質テスト (proptest) は `ci.yml` の `cargo test` に入っている。
+# こちらは同じ関数を、分岐を広げる方向へ入力を育てながら長く回す。nightly が
+# 要るので `ci.yml` とは分けた。
+#
+# - 週次: 1 ターゲット 10 分。勧告と同じく、コードが止まっている間にも回す。
+# - PR: 復号器か fuzz を触ったときだけ、1 ターゲット 1 分。
+#
+# 落ちたら、ログの `Base64:` の行が再現入力。`fuzz/artifacts/` に置いて
+# `cargo +nightly fuzz run <target> <file>` で手元で再現できる。
+name: fuzz
+
+# **GitHub では手動でしか回さない。** 私的リポジトリの実行時間を使い切らないよう、
+# 普段は `docker/ci.sh` を DinD の `dev` で回す。ここは同じ手順の控え。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# action は commit で固定する。理由は `ci.yml` の同じ位置に書いてある。
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http3_frames, capsules, qpack, huffman, structured_fields]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || '600' }}
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$SECONDS_PER_TARGET

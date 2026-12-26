@@ -1,0 +1,22 @@
+# 処理の重さを測る。同じ負荷を apus と素の quinn にかけ、差を apus の上乗せとして見る。
+#
+# 本体とは別 crate (`[workspace]` を空にして外す)。公開物にも入れない
+# (`../Cargo.toml` の `exclude`)。回し方は CLAUDE.md の「測ってから直す」。
+[package]
+name = "apus-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+apus = { path = ".." }
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.14"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[profile.release]
+debug = 1
+
+[workspace]

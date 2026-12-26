@@ -1,0 +1,23 @@
+# 独立実装との相互接続テスト。
+#
+# 本体の結合テストは apus 同士か、手書きの quinn の相手。どちらも本クレートと同じ
+# 読み方を写しうるので、仕様の取り違えが両側で相殺される。ここでは HTTP/3 から上を
+# 独立に書いた wtransport と、両方向で実際に繋ぐ。
+#
+# 本体とは別 crate。wtransport は Rust 1.88 以上を要し、本体の最低版 (1.87) より
+# 新しいので dev-dependency にできない。`[workspace]` を空で持たせて本体の
+# ワークスペースから外し、公開物にも入れない (`../Cargo.toml` の `exclude`)。
+# CI では `.github/workflows/interop.yml` が回す。
+[package]
+name = "apus-interop"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+apus = { path = ".." }
+wtransport = "0.7.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[workspace]

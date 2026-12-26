@@ -16,8 +16,8 @@
 //! 抜けると、まともに喋らない相手 1 本で待ち受けが終わる。
 //!
 //! ```no_run
-//! # use rustport::WebTransportServer;
-//! # async fn run(server: WebTransportServer) -> rustport::Result<()> {
+//! # use apus::WebTransportServer;
+//! # async fn run(server: WebTransportServer) -> apus::Result<()> {
 //! while let Some(connection) = server.accept().await {
 //!     let Ok(connection) = connection else {
 //!         continue; // この接続だけ諦める。待ち受けは続ける。
@@ -68,6 +68,20 @@ pub const RETRY_THRESHOLD: usize = MAX_CONCURRENT_SETUPS / 2;
 const _: () = assert!(RETRY_THRESHOLD <= MAX_CONCURRENT_SETUPS);
 
 /// WebTransport のサーバ。
+///
+/// # 数を絞るのは 2 段階だけ
+///
+/// このクレートが数えるのは**初期化中の接続** ([`MAX_CONCURRENT_SETUPS`]) と、
+/// **1 接続あたりのセッション** ([`WebTransportServer::with_max_sessions`]) の 2 つ。
+///
+/// **確立済みの接続の総数は数えていない。** 初期化を終えた接続は
+/// [`WebTransportServer::accept`] から応用へ渡り、以後の寿命は応用が握る。相手は
+/// 握手を繰り返すだけで接続を積み上げられるので、公開するサーバでは応用側で
+/// 総数を絞ること — [`WebTransportServer::accept`] が返した数を数え、超えたら
+/// [`WebTransportConnection::close`] で畳むのがいちばん短い形。
+///
+/// ライブラリで決め打ちにしないのは、適切な数が置き場所と機材で変わるため。
+/// ただし**絞らないという選択肢は無い。**
 #[derive(Debug, Clone)]
 pub struct WebTransportServer {
     transport: ServerTransport,

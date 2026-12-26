@@ -2,9 +2,9 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "sample",
+      "name": "nextjs",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["sample/node_modules/next/dist/bin/next", "dev", "sample"],
+      "runtimeArgs": ["sample/nextjs/node_modules/next/dist/bin/next", "dev", "sample/nextjs"],
       "port": 3000,
       "autoPort": true
     }

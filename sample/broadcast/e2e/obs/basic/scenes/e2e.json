@@ -1,0 +1,30 @@
+{
+  "name": "e2e",
+  "current_scene": "main",
+  "current_program_scene": "main",
+  "scene_order": [{ "name": "main" }],
+  "sources": [
+    {
+      "id": "ffmpeg_source",
+      "name": "clip",
+      "mixers": 255,
+      "volume": 1.0,
+      "enabled": true,
+      "settings": { "local_file": "/clip.mp4", "looping": true, "is_local_file": true }
+    },
+    {
+      "id": "scene",
+      "name": "main",
+      "enabled": true,
+      "settings": {
+        "id_counter": 1,
+        "items": [
+          {
+            "name": "clip", "id": 1, "visible": true, "align": 5,
+            "pos": { "x": 0.0, "y": 0.0 }, "scale": { "x": 1.0, "y": 1.0 }
+          }
+        ]
+      }
+    }
+  ]
+}

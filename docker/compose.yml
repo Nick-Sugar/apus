@@ -1,0 +1,55 @@
+# 開発・検証用の DinD 環境。
+#
+#   docker compose -f docker/compose.yml up -d --build
+#   docker compose -f docker/compose.yml exec dev cargo test
+#
+# - `dind`: 入れ子の Docker デーモン。検証で立てるコンテナ (相互接続の相手など) は
+#   ここに載る。ホストのデーモンには載らない。
+# - `dev`: 作業場所。リポジトリを `/work` に繋ぐ。ビルド成果物とクレートのキャッシュは
+#   名前付きボリュームに置き、Windows 側の `target/` と混ぜない。
+#
+# `dind` は TLS つき (2376)。証明書はデーモンが起動時に作り、`docker-certs` 経由で
+# `dev` にだけ渡す。TLS なしの TCP は Docker が非推奨にしていて、次の版で動かなくなる。
+name: apus-dev
+
+services:
+  dind:
+    image: docker:28-dind
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+    volumes:
+      - dind-data:/var/lib/docker
+      - docker-certs:/certs
+      # 入れ子のコンテナへ同じパスで渡すため (`e2e/run.sh` の `-v /work:/work`)。
+      # `-v` のパスは `dind` の中で解かれるので、`dev` と同じ場所に置く。
+      - ..:/work
+      - cargo-target:/cache/target
+    # デーモンが作る証明書は `docker` 宛て。その名前で引けるようにする。
+    networks:
+      default:
+        aliases: [docker]
+
+  dev:
+    build:
+      context: .
+      dockerfile: dev.Dockerfile
+    depends_on:
+      - dind
+    environment:
+      DOCKER_HOST: tcp://docker:2376
+      DOCKER_TLS_VERIFY: "1"
+      DOCKER_CERT_PATH: /certs/client
+      CARGO_TARGET_DIR: /cache/target
+    volumes:
+      - ..:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/cache/target
+      - docker-certs:/certs:ro
+    command: ["sleep", "infinity"]
+
+volumes:
+  dind-data:
+  docker-certs:
+  cargo-registry:
+  cargo-target:

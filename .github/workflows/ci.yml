@@ -1,0 +1,74 @@
+# 組んで、試験して、静的解析を通す。
+#
+# **試験と clippy を回す workflow が無かった。** audit.yml は依存の勧告だけを見て
+# いて、仕様違反を固定した結合テスト (`tears_the_connection_down_when_*`、
+# `never_writes_a_rejection_the_client_would_read_as_success` など) は 1 度も
+# 回っていなかった。回らないテストは無いのと同じ。
+#
+# **見本 (`sample/`) はここで見ない。** CI で見るのは本クレートの試験・ビルド・
+# 公開だけに絞ってある。見本を回すのは手作業 (`sample/README.md`)。
+name: ci
+
+# **GitHub では手動でしか回さない。** 私的リポジトリの実行時間を使い切らないよう、
+# 普段は `docker/ci.sh` を DinD の `dev` で回す。ここは同じ手順の控え。
+on:
+  workflow_dispatch:
+
+# 読むだけで足りる。書き込みを与えると、fork からの PR で走らせる余地ができる。
+permissions:
+  contents: read
+
+# **action は commit で固定する。** `@v4` はタグ、`@stable` に至ってはブランチで、
+# どちらも作者が動かせる。動かされた先のコードは、この workflow の権限と
+# チェックアウトした作業ツリーをそのまま握る。参照を版で書くと、上流が乗っ取られた
+# 時点でこちらのビルドが乗っ取られる (supply chain 攻撃の定番経路)。
+# 版の追従は `.github/dependabot.yml` に任せる — 固定と自動更新は対で使う。
+#
+# `dtolnay/rust-toolchain` は参照名からツールチェーンを決めるので、commit で
+# 固定したら `toolchain:` を明示する。省くと何も入らない。
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      # 警告を残さない。`Cargo.toml` の `[lints]` に集めた診断がここで効く。
+      - name: Lint every target
+        run: cargo clippy --all-targets -- -D warnings
+
+      # 単体・結合・ドキュメントの全部。結合テストは実際にループバックへ
+      # ソケットを開き、諦めるのを待つものがあるので数十秒かかる。
+      - name: Run the tests
+        run: cargo test --all-targets
+
+      - name: Run the documentation tests
+        run: cargo test --doc
+
+      # ドキュメントを公開する workflow は無い (公開すれば docs.rs が作る) ので、
+      # `[lints.rustdoc]` の診断が効くのはここだけ。リンク切れは deny してあるが、
+      # `missing_docs` などの warn も通さない。**公開してから docs.rs で落ちても
+      # その版は取り消せない**ので、PR の時点で落とす。
+      - name: Generate the documentation
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # 公開する形でも組めることを確かめる。`[profile.release]` は lto と
+      # `opt-level = "z"` を指定しているので、debug と同じとは限らない。
+      - name: Build in release mode
+        run: cargo build --release
+
+      # **`cargo publish` が実際に詰める中身をここで見る。** `exclude` の書き
+      # 損ないは、組めることだけを見ても分からない。公開は取り消せないので、
+      # tag を打つ前に PR の時点で落とす。
+      #
+      # `--no-verify` で組み直しは省く。詰めた中身が組めるかどうかは
+      # `release.yml` の `cargo publish` が上げる前に必ず見るので、ここで
+      # 依存をもう 1 度組む意味は無い。ここで見たいのは中身のほう。
+      - name: Package the crate
+        run: cargo package --no-verify

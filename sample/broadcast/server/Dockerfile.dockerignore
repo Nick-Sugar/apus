@@ -1,0 +1,7 @@
+# 文脈 (リポジトリの根) から、組むのに要るものだけを送る。
+*
+!Cargo.toml
+!README.md
+!src
+!sample/broadcast/server
+sample/broadcast/server/target

@@ -75,6 +75,7 @@ mod tests {
             authority: "example.com:4433".to_string(),
             path: "/echo".to_string(),
             origin: None,
+            available_protocols: Vec::new(),
         }
     }
 
@@ -118,6 +119,7 @@ mod tests {
             accepts_extended_connect: true,
             accepts_datagrams: false,
             max_sessions: 1,
+            ..PeerCapabilities::default()
         };
         assert!(matches!(
             verify_client_capabilities(&disabled),
@@ -134,6 +136,7 @@ mod tests {
             accepts_extended_connect: false,
             accepts_datagrams: true,
             max_sessions: 1,
+            ..PeerCapabilities::default()
         };
         assert!(verify_client_capabilities(&browser).is_ok());
     }
@@ -145,6 +148,7 @@ mod tests {
             accepts_extended_connect: false,
             accepts_datagrams: true,
             max_sessions: 0,
+            ..PeerCapabilities::default()
         };
         assert!(verify_client_capabilities(&capabilities).is_ok());
     }

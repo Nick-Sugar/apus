@@ -1,0 +1,40 @@
+# 独立実装 (wtransport) との相互接続テスト。中身は `interop/`。
+#
+# `ci.yml` の結合テストは apus 同士か手書きの quinn の相手で、どちらも本クレートと
+# 同じ読み方を写しうる。ここは HTTP/3 から上を別の人が書いた実装と繋ぐ。
+# wtransport は Rust 1.88 以上を要するので、本体の crate には入れず別に回す。
+#
+# 本体のコードは毎回変わりうるので PR と master への push の両方で回す。相手の
+# 新しい版で壊れることもあるので週次でも回す (`Cargo.lock` を追跡していないので、
+# その時点の最新の互換版が選ばれる)。
+name: interop
+
+# **GitHub では手動でしか回さない。** 私的リポジトリの実行時間を使い切らないよう、
+# 普段は `docker/ci.sh` を DinD の `dev` で回す。ここは同じ手順の控え。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# action は commit で固定する。理由は `ci.yml` の同じ位置に書いてある。
+jobs:
+  wtransport:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: interop
+
+      - name: Lint the interop tests
+        working-directory: interop
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run the interop tests
+        working-directory: interop
+        run: cargo test

@@ -10,6 +10,7 @@ pub mod capsules;
 pub mod http3_frames;
 pub mod huffman_codes;
 pub mod qpack;
+pub mod structured_fields;
 pub mod var_ints;
 
 pub use buffers::{Reader, Writer};

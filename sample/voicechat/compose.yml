@@ -1,0 +1,36 @@
+# apus voicechat。リポジトリの根で:
+#
+#   docker compose -f sample/voicechat/compose.yml up --build
+#
+# Chrome か Edge で http://localhost:8080 を開く。どちらのポートもループバックにだけ出す。
+# 8080 が埋まっていれば VOICECHAT_WEB_PORT で変える (オリジンはポートを問わず許している)。
+name: voicechat
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: sample/voicechat/server/Dockerfile
+    ports:
+      - "127.0.0.1:4433:4433/udp"
+    volumes:
+      - data:/data
+      - cert:/cert
+    restart: unless-stopped
+
+  web:
+    image: nginx:1-alpine
+    ports:
+      - "127.0.0.1:${VOICECHAT_WEB_PORT:-8080}:80"
+    volumes:
+      - ./web:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - cert:/cert:ro
+    depends_on:
+      - server
+
+volumes:
+  # 発言、サーバ、チャンネル (SQLite)。`docker compose down -v` で消える。
+  data:
+  # 証明書の指紋。サーバが書き、web が配る。
+  cert:

@@ -465,4 +465,25 @@ mod tests {
         let shortest: Vec<u8> = (0..=255u8).filter(|byte| CODES[*byte as usize].0 == 5).collect();
         assert_eq!(shortest, b"012aceiost");
     }
+
+    // 性質テスト (#21)。相手が送るバイト列は任意なので、決め打ちの例だけでなく
+    // 生成した入力で「panic しない」「符号化して戻せば元に戻る」を確かめる。
+    proptest::proptest! {
+        #[test]
+        fn round_trips_any_bytes(source in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            let mut encoded = Vec::new();
+            let len = encode(&source, &mut encoded);
+            proptest::prop_assert_eq!(len, encoded.len());
+            proptest::prop_assert_eq!(len, measure_encoded_len(&source));
+            let mut decoded = Vec::new();
+            decode(&encoded, &mut decoded).expect("decodes");
+            proptest::prop_assert_eq!(decoded, source);
+        }
+
+        #[test]
+        fn decodes_any_bytes_without_panicking(bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..256)) {
+            let mut decoded = Vec::new();
+            let _ = decode(&bytes, &mut decoded);
+        }
+    }
 }

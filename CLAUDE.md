@@ -18,8 +18,14 @@ QUIC のパケットやフレーム、TLS の鍵スケジュール、証明書�
 ## 絶対に守る制約
 
 1. **`unsafe` を書かない。** `Cargo.toml` で `unsafe_code = "forbid"` を指定している。
-2. **依存の向きは `domain` へ。** `domain` は quinn も rustls も知らない。
-   知らないままにしておくことで、ソケットなしで状態遷移を試験できる。
+2. **`domain` は他の層を参照しない。`entities/` と `values/` は quinn も rustls も
+   知らない。** 知らないままにしておくことで、ソケットなしで状態遷移を試験できる。
+   - 例外は `errors.rs` だけ。公開の `Error` が quinn と rustls のエラーを包む
+     (原因を `source()` で辿れるように)。外すと公開 API が壊れるので変えない。
+   - `application` は `infrastructure` のコーデックを直接呼ぶ。**間に trait を挟まない**
+     — 実装が 1 つしかなく、読む量が増えるだけ。DDD は層の分け方を借りているだけ。
+     逆向きも 2 か所ある (`control_streams.rs` の SETTINGS、`dispatchers.rs` の
+     データグラムの見出し)。守る向きは `domain` だけ。
 3. **rustls の機能フラグを quinn と揃える。** どちらも `ring` のみ。食い違うと
    プロセス既定の暗号プロバイダが決まらず、実行時まで問題が出ない。
 

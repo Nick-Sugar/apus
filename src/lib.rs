@@ -20,19 +20,19 @@
 //! | RFC 9204 | QPACK (静的テーブルのみ) |
 //! | RFC 9220 | HTTP/3 の拡張 CONNECT |
 //! | RFC 9297 | HTTP Datagrams と Capsule Protocol |
-//! | draft-ietf-webtrans-http3-16 | WebTransport over HTTP/3 (Internet-Draft) |
+//! | draft-ietf-webtrans-http3-17 | WebTransport over HTTP/3 (Internet-Draft) |
 //! | W3C WebTransport | ブラウザ API のセマンティクス |
 //!
-//! ## レイヤ構成 (DDD)
+//! ## レイヤ構成 (DDD 風)
 //!
 //! ```text
 //! presentation    公開 API。W3C WebTransport のセマンティクスを Rust 型で表現する。
 //!      ↓
 //! application     ユースケース。送るべきバイト列を組み立てる。I/O は持たない。
-//!      ↓
-//! domain          純粋なドメイン。セッションの状態遷移だけ。
-//!      ↑
+//!      ↓          バイト列の形は infrastructure のコーデックを直接呼んで作る。
 //! infrastructure  ワイヤフォーマットのコーデックと、quinn / rustls との境界。
+//!      ↓
+//! domain          セッションの状態遷移、フロー制御の勘定、値、エラー型。
 //! ```
 //!
 //! ## 型の層

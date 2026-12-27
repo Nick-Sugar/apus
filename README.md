@@ -32,7 +32,7 @@ quinn は HTTP/3 を持たない。QUIC トランスポートまでで止まる�
 | RFC 9204 | QPACK (静的テーブルのみ) |
 | RFC 9220 | HTTP/3 の拡張 CONNECT |
 | RFC 9297 | HTTP Datagrams と Capsule Protocol |
-| draft-ietf-webtrans-http3-16 | WebTransport over HTTP/3 (Internet-Draft) |
+| draft-ietf-webtrans-http3-17 | WebTransport over HTTP/3 (Internet-Draft) |
 | W3C WebTransport | ブラウザ API のセマンティクス |
 
 ---
@@ -295,10 +295,10 @@ let client = WebTransportClient::with_tls(tls)?;
 presentation    公開 API。W3C WebTransport のセマンティクスを Rust 型で表現する。
      ↓
 application     ユースケース。送るべきバイト列を組み立てる。I/O は持たない。
-     ↓
-domain          純粋なドメイン。セッションの状態遷移だけ。
-     ↑
+     ↓          バイト列の形は infrastructure のコーデックを直接呼んで作る。
 infrastructure  ワイヤフォーマットのコーデックと、quinn / rustls との境界。
+     ↓
+domain          セッションの状態遷移、フロー制御の勘定、値、エラー型。
 ```
 
 ```
@@ -316,8 +316,9 @@ src/
 └── presentation/          Client / Server, Connection, Session, Stream
 ```
 
-依存の向きは常に `domain` へ向かう。`domain` は quinn も rustls も知らないため、
-ソケットを開かずにセッションの状態遷移を試験できる。
+DDD の層の分け方だけを借りている。`domain` は他の層を参照しない。状態遷移と
+フロー制御 (`entities/`・`values/`) は quinn も rustls も知らないため、ソケットを
+開かずに試験できる。例外は `errors.rs` で、元の原因を辿れるよう両者のエラーを包む。
 
 ### 設計方針
 
@@ -388,12 +389,12 @@ WebTransport over HTTP/3 はまだ Internet-Draft なので、参照した版を
 
 ### どの版に追従しているか
 
-**ワイヤに出す SETTINGS は、実際のブラウザが読む版に合わせてある。** draft-16 とは
+**ワイヤに出す SETTINGS は、実際のブラウザが読む版に合わせてある。** draft-17 とは
 一致しない。一致させると今日のブラウザと通信できなくなる。
 
-| 出しているもの | 由来 | draft-16 では |
+| 出しているもの | 由来 | draft-17 では |
 |----------------|------|---------------|
-| `ENABLE_WEBTRANSPORT` 0x2b603742 | draft-02 §3.1 | 別名の `SETTINGS_WT_ENABLED` 0x2c7cf000 (§9.2) |
+| `ENABLE_WEBTRANSPORT` 0x2b603742 | draft-02 §3.1 | 別名の `SETTINGS_WT_ENABLED` 0x20b8933b (§9.2。-16 では 0x2c7cf000) |
 | `WEBTRANSPORT_MAX_SESSIONS` 0xc671706a | -07〜-13 頃 | **無い。** §5.2 は 429 と `H3_REQUEST_REJECTED` で絞る |
 | `WT_INITIAL_MAX_STREAMS_UNI` / `_BIDI` / `WT_INITIAL_MAX_DATA` 0x2b64 / 0x2b65 / 0x2b61 | draft-16 §5.5 | 同じ。ブラウザは出さないので、ブラウザ相手ではフロー制御は無効 |
 
@@ -477,7 +478,7 @@ dev-dependency だけ — 結合テストとサンプルの自己署名証明書
 
 - 値も名前もハフマン符号化した拡張 CONNECT
 - `origin` を静的テーブルの索引 90 で送る (リテラルではない)
-- 本クレートが名前を知らない静的索引を混ぜる (読み飛ばせること)
+- 本クレートが符号化には使わない静的索引を混ぜる (読めること)
 - ブラウザが出さない設定を**出さない** (`ENABLE_CONNECT_PROTOCOL` など)
 - GREASE の SETTINGS 識別子と単方向ストリーム型
 - 通知した上限を無視してセッションを開く (サーバが 429 で断ること)
